@@ -19,7 +19,8 @@ pub struct Verified {
 
 /// What the event must carry.
 pub struct Expect<'a> {
-    pub url: &'a str,
+    /// `u` must equal one of these (the request's URL at each of the server's addresses).
+    pub urls: &'a [String],
     pub method: &'a str,
     pub now: i64,
     /// `created_at` must be within this many seconds of `now`.
@@ -79,7 +80,7 @@ pub fn verify_event(ev: &Event, exp: &Expect<'_>) -> Result<Verified, Rejected> 
         }
     }
     let u = tag(ev, "u").ok_or(Rejected)?;
-    if u != exp.url {
+    if !exp.urls.iter().any(|x| x == u) {
         return Err(Rejected);
     }
     let m = tag(ev, "method").ok_or(Rejected)?;

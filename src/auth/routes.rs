@@ -89,10 +89,10 @@ async fn verify(AxState(s): AxState<State>, Extension(ctx): Extension<Ctx>, body
     };
     let remember = b.get("remember_device").and_then(Value::as_bool).unwrap_or(false);
     let bearer = b.get("bearer").and_then(Value::as_bool).unwrap_or(false);
-    let url = format!("{}/api/v1/auth/nostr/verify", s.cfg.public_url);
+    let urls = s.cfg.urls_for("/api/v1/auth/nostr/verify");
     let v = nip98::verify_json(
         &ev,
-        &nip98::Expect { url: &url, method: "POST", now: s.clock.unix(), window: 60, not_before: None },
+        &nip98::Expect { urls: &urls, method: "POST", now: s.clock.unix(), window: 60, not_before: None },
     )
     .map_err(|_| ApiError::Unauthorized)?;
     let challenge = v.challenge.clone().ok_or(ApiError::Unauthorized)?;
@@ -839,8 +839,8 @@ async fn add_key(AxState(s): AxState<State>, Extension(ctx): Extension<Ctx>, bod
     }
     // The step-up comes first, from what the account already had.
     super::step_up(&s, &ctx, &b, &caller.user_id).await?;
-    let url = format!("{}/api/v1/me/nostr-keys", s.cfg.public_url);
-    let v = nip98::verify_json(&ev, &nip98::Expect { url: &url, method: "POST", now: s.clock.unix(), window: 60, not_before: None })
+    let urls = s.cfg.urls_for("/api/v1/me/nostr-keys");
+    let v = nip98::verify_json(&ev, &nip98::Expect { urls: &urls, method: "POST", now: s.clock.unix(), window: 60, not_before: None })
         .map_err(|_| ApiError::Validation("event".into()))?;
     let ch = v.challenge.clone().ok_or(ApiError::Validation("event".into()))?;
     let now = s.now();

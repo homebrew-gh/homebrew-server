@@ -119,8 +119,10 @@ pub struct Ctx {
     pub ip: std::net::IpAddr,
     pub body_hash: String,
     pub method: Method,
-    /// The full URL as the client addressed it (`<public url><path and query>`).
+    /// The full URL at the public address (`<public url><path and query>`).
     pub url: String,
+    /// The same path at every address the server answers at, the public one first.
+    pub urls: Vec<String>,
     pub headers: HeaderMap,
 }
 
@@ -233,8 +235,9 @@ async fn guard(AxState(state): AxState<State>, opts: RouteOpts, req: Request, ne
     let ip = auth::client_ip(&state.cfg, peer, &parts.headers);
     let path_q = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
     let url = format!("{}{}", state.cfg.public_url, path_q);
+    let urls = state.cfg.urls_for(path_q);
 
-    let resolved = auth::resolve(&state, &parts.method, &url, &parts.headers, &body_hash).await;
+    let resolved = auth::resolve(&state, &parts.method, &urls, &parts.headers, &body_hash).await;
     let (caller, via_cookie, bad_credential) = match resolved {
         Ok(Some((c, cookie))) => (Some(c), cookie, false),
         Ok(None) => (None, false, false),
@@ -251,7 +254,7 @@ async fn guard(AxState(state): AxState<State>, opts: RouteOpts, req: Request, ne
             .headers
             .get(header::ORIGIN)
             .and_then(|v| v.to_str().ok())
-            .map(|o| o.trim_end_matches('/') == origin_of(&state.cfg.public_url))
+            .map(|o| state.cfg.is_own_origin(o))
             .unwrap_or(false);
         let ct_ok = bytes.is_empty()
             || opts.binary_body
@@ -285,7 +288,7 @@ async fn guard(AxState(state): AxState<State>, opts: RouteOpts, req: Request, ne
     }
     let _ = bad_credential; // a dead credential on a public route is anonymous (logout, accept)
 
-    let ctx = Ctx { caller, ip, body_hash, method: parts.method.clone(), url, headers: parts.headers.clone() };
+    let ctx = Ctx { caller, ip, body_hash, method: parts.method.clone(), url, urls, headers: parts.headers.clone() };
     let mut req = Request::from_parts(parts, Body::from(bytes));
     req.extensions_mut().insert(ctx);
     next.run(req).await
