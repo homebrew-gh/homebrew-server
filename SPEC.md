@@ -241,3 +241,54 @@ TimeStamp tests about plain folders, reindex, media, transcription, world days a
 are not ported: those are TimeStamp's own (B §2, second column).
 
 Slow drills sit behind the `drills` feature: `cargo test --features drills -- --test-threads=1`.
+
+## 7. Where the build differs from this spec (M1)
+
+Written when M1 was built. Each line is what was built, and why. None changes a BACKEND rule; the
+ones marked **(B)** go further than BACKEND says and should be proposed in homebrew-transition if
+the other apps are to follow.
+
+- **Tables.** Besides §3's, the crate has `file_uploads` (an upload is usable only by its uploader
+  until a record names it; unclaimed uploads go after 24 hours) and `approvals` (who approved which
+  draft). `App.file_refs` names the columns that hold file hashes, so `files` can count references.
+- **Tokens.** The token field is `allowed_visibilities` (not `visibilities`), matching the cursor
+  binding in §3.7. `auth_tokens.created_by_token_id` records which session minted a token, so a
+  credential's removal can end what it started.
+- **Removing a credential** (B §5): removing a Nostr key ends that key's sessions, the tokens they
+  minted, and every trusted device except the caller's; other sessions stay. Adding a key revokes
+  nothing. A password or email change, and a used reset, revoke **every** session and token but the
+  caller's own (TimeStamp's behaviour), which is broader than "what it started". **(B)**
+- **A corrupt or unreadable `server.key`** fails closed (stored secrets read as `needs_reentry`,
+  nothing new can be stored) and the server keeps serving, the same as a missing key. **(B)**
+- **Outbound.** The blocked list adds `100::/64` (discard) and `3fff::/20` (documentation) to TS
+  §10.4's. "At most 5 redirects" means the sixth is refused.
+- **Cookie writes.** A request that carries an `Authorization` header is judged by that header, not
+  by cookie-write rules, even on a public route (an invitation accepted with NIP-98 has no cookie).
+- **Backups.** `backup` from the CLI always makes a new `<app>-manual-<UTC time>.db`; only the nightly
+  job reuses an existing copy for its date. `restore` checkpoints the current database's WAL before
+  keeping it as `<app>-before-restore-<time>.db`, so the kept copy is complete after a crash.
+- **Migrations.** The testkit feature has `db::FAIL_AFTER_APPLY`, a crash point after a migration is
+  applied and before it is recorded, used by the rule 16 test.
+- **MCP over stdio** takes its token from `<APP>_MCP_TOKEN`; it is never a flag (flags show in
+  `ps`).
+- **Server internals.** The router is held as `Mutex<Option<Router>>` on the state so a stopped test
+  server releases it (state → router → state would otherwise never drop).
+- **Testkit.** Beyond §3.18: `restart`, `stop`/`start` on a kept data folder, `login`/`login_from`,
+  `sign_in`, `nip98_with`, `send_with`/`send_public`, `works(secret)` and `enqueue`.
+- **Lints.** `cargo clippy -D warnings` is clean with `type_complexity` and `too_many_arguments`
+  allowed crate-wide (SQL rows read as tuples beside their query). NIP-98 checks fail with a unit
+  `Rejected` error that carries no detail.
+- **Name ban.** `tests/no_app_names.rs` fails the build if `src/` names a suite app, an app record
+  type as a quoted name or in a ref, or an app route.
+- **Not built in M1** (an app needs them first): tus uploads, offline `age`-encrypted backups and
+  the printed recovery kit (the `backup_age_recipient` column exists, nothing uses it yet), and the
+  `openapi` drift helper. Device pairing and `GET /peer-cards` are built but have no tests of their
+  own yet. No §16 rule depends on any of these; they are M2 work or later.
+
+### Test names
+
+The ported tests are named `ts_<TimeStamp name>` as §6 says. The rule 16 test is
+`ts_TestInvStoreMigrationCrashThenCleanStart`. Rule 19's extra TimeStamp tests are
+`ts_TestInvStoreCLIRefusesMissingDataDir` and `ts_TestInvAuthBootstrapClosedOverHTTPAndRaceSafe`
+(which also checks `reclaim`). The drills are `ts_TestDrillRestore` and `ts_TestDrillSIGKILLLoop`.
+
