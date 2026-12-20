@@ -15,10 +15,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      - name: Setup Rust (the version in rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
