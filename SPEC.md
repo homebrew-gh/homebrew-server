@@ -1,0 +1,243 @@
+# homebrew-server: the shared crate for the suite's Rust servers
+
+Status: **draft for review, 19 Dec 2026.** No code yet. Working name from
+`homebrew-transition/BACKEND.md` §17.
+
+## 1. What it is
+
+One Rust library crate holding what every Rust server in the homebrew suite has inside
+(BACKEND.md §3–§16), so CypherLog, NoMoXcel, FiatLife and ERV share one copy of the
+security-critical code instead of four. It is a port of TimeStamp's rules (TimeStamp `SCHEMA.md`
+§8, §10, §12 and `INVARIANTS.md`), with their tests.
+
+**The rule for what goes in:** a part goes in the crate only if every one of the four apps needs it
+unchanged. Each app keeps its own record tables, routes, cards, MCP tools, job kinds, importer
+mapping and integrations (SimpleFIN, price feeds, AI). Nothing names an app: a build test fails if
+the source mentions `cypherlog`, `fiatlife`, `nomoxcel` or `erv`, or any app's record type.
+
+**Normative sources, in order:** BACKEND.md (must build as written; changes proposed in
+homebrew-transition first), then TimeStamp's `SCHEMA.md` and `INVARIANTS.md` for the detail
+BACKEND points at ("TS §"). Where this file and those disagree, they win and this file is fixed.
+
+CypherLog starts the crate (PLAN step 3); the others build on it in PLAN step 5.
+
+## 2. Stack
+
+Matching the three existing Rust servers, so they can adopt it without a rewrite:
+
+| Need | Choice |
+|---|---|
+| HTTP | `axum` 0.7, `tokio`, `tower`, `tower-http` 0.5 |
+| Database | `rusqlite` (bundled SQLite, FTS5), WAL; one writer connection behind a mutex that serializes write transactions, plus a small pool of read connections |
+| Passwords | `argon2` 0.5 (argon2id) |
+| Stored secrets | `chacha20poly1305` (XChaCha20-Poly1305), `hkdf`, `sha2` |
+| Feed cursors | `aes-gcm` |
+| Nostr | `nostr` 0.44 (event and signature checks, NIP-98, NIP-44 and NIP-59 for NIP-17 DMs); no relay client except for sending DMs |
+| Outbound HTTP | `reqwest` 0.12 (rustls) with a custom DNS resolver and connector that check the IP after resolution (§3.9) |
+| Email | `lettre` (SMTP) |
+| IDs | `uuid` v7 |
+| Logs | `tracing` |
+
+MIT licence, like the apps. Local repo for now (`~/Projects/homebrew-server`, `main`); apps depend
+on it by path until it has a remote.
+
+## 3. Modules
+
+Each module names the BACKEND section it builds and the TimeStamp text it ports.
+
+### 3.1 `data` — data folder, lock, configuration (B §3)
+- Resolves `<data>` once at startup; refuses a path that doesn't exist; checks `files/`,
+  `staging/`, `backups/` and `secrets/` are on one filesystem.
+- `<app>.lock`: one process per data folder, for `serve` and every CLI command.
+- Crash-safe file writes: temporary name, `fsync`, rename, `fsync` of the folder.
+- `Config` with the app's prefix (`<APP>_DATA`, `_LISTEN`, `_PUBLIC_URL`, `_TRUSTED_PROXIES`,
+  `_SMTP_*`, `_OUTBOUND_ALLOW`, `_PEER_<NAME>_URL`, `_TIMEZONE`), from flags and environment.
+
+### 3.2 `db` — store and migrations (B §2, §14)
+- Opens `app.db` in WAL with foreign keys on; `with_write(|tx| …)` and `with_read(|conn| …)`.
+- Migrations: the crate's own numbered list (`hs_0001…`) and the app's (`app_0001…`), each run in
+  its own transaction or written to be safe to re-run, recorded in `schema_migrations`. A copy of
+  the database is taken first (`<app>-pre-<version>.db`). Refuses to start on a database newer than
+  the binary.
+- `server_meta` (`change_seq`, `sync_epoch`, `removals_pruned_seq`, plus app keys).
+
+### 3.3 `records` — the common columns and the record registry (B §4)
+- The B §4 column set as a SQL fragment and a Rust struct (`RecordMeta`).
+- `RecordType`, a trait each app implements per table: table name, ref type, route plural, parent
+  (if any), validation, how to read and write its own fields, card builder, search text. The crate
+  drives the common behaviour from it: UUIDv7 IDs, `version` and `expected_version` (`409`),
+  `change_seq` on every write, soft and hard delete with removals, `external_id` rules (TS §8
+  mechanism 4), unknown fields kept in `extensions_json`, visibility (`private`, `household`), and
+  ref parsing (300 bytes, no whitespace or controls, three parts).
+- A generic router for B §6's five routes per type, with paging (1–200, opaque cursors), so an
+  app's list, create, read, edit and delete routes behave the same way in every app. Apps add
+  filters and their own routes.
+- Hooks an app can use for rules BACKEND leaves to it: who may edit a `household` record, children
+  that follow a parent, and checks on references between records.
+
+### 3.4 `accounts` — people, households, invitations (B §5; TS §8 "Signing in", mechanism 4)
+- Tables `users`, `user_nostr_keys` (with the "keep one way in" triggers), `households`,
+  `household_members` (`owner`, `contributor`, `reader`), `invitations`, `auth_challenges`,
+  `user_preferences`.
+- Invitation only; `bootstrap` creates the first admin and household from the console; accepting
+  while signed in mints nothing; accepting into a household you're already in is `409`.
+
+### 3.5 `auth` — sign-in, tokens, devices, limiter, step-up (B §5; TS §8 mechanisms 1–3, §10.7)
+- Nostr sign-in by challenge (NIP-98 kind 27235, 60-second window, single use, `u` equal to the
+  configured public URL); per-request NIP-98 with body hash and a 120-second replay memory that
+  also rejects events signed before the server started.
+- Password sign-in (argon2id) through **one limiter**: per address (IPv4 /32, IPv6 /64), per
+  account, per trusted device; reserved atomically before argon2; failure buckets never evicted
+  early; a full request-rate map refuses rather than evicts; the client address from trusted proxies
+  only.
+- Trusted devices (32 random bytes, only the hash stored, 180 days, 10 per person, never
+  authenticate alone).
+- Step-up: `current_password` or a NIP-98 step-up bound to URL, method, body hash and a single-use
+  `step_up` challenge, signed by a key the account already had; one identical `403` on failure.
+- Removing a credential revokes its sessions and tokens and every other trusted device.
+- `auth_tokens` (`session`, `device`, `api`, `mcp`, `peer_app`): hashes only, shown once, limited to
+  listed households and visibilities, never broader than the maker; `mcp` and `peer_app` can never
+  hold `write` (a CHECK).
+- Device pairing (RFC 8628).
+- Cookie writes need matching `Origin` and `application/json`; logout works with a dead cookie.
+- Password reset and email verification: always `202`, at most 3 emails per address per hour, a
+  used reset revokes everything.
+
+### 3.6 `routes` — classification and errors (B §6)
+- Every route is registered with a class (none, session only, token with scope X, admin session)
+  in one table; middleware enforces it; `route_table()` lets the sweep test check every registered
+  route is classified.
+- Errors: the fixed bodies in B §6's table, never echoing identifiers, content or Rust type names
+  (a JSON body that doesn't parse is `invalid request body`).
+- `GET /api/v1/health`.
+- `openapi` helpers: a test that fails when `docs/openapi.json` and the registered routes drift.
+
+### 3.7 `feed` — the change feed (B §7; TS §12.2)
+- `next_change_seq(tx)`; `record_removals` (`narrowed`, `hard_delete`, `was_visibility`) with a
+  number after the record's; `GET /households/{slug}/changes` merging every registered type's
+  changed rows with removals in one ordered stream, `pos`, `limit` 1–1000, `start=now`, the
+  listing floor.
+- Cursors sealed with AES-256-GCM under a key from `sync_epoch`, bound to household, person and the
+  token's visibilities; `410 {"error":"resync"}` for one that won't open, belongs to someone else,
+  points past the current number, or is older than pruned removals. A restore sets a new epoch.
+
+### 3.8 `secrets` — stored secrets (B §9; TS §10.1)
+- `secrets/server.key`, HKDF labels `"<app>:secrets:v1:aead"` and `"<app>:secrets:v1:kid"`,
+  XChaCha20-Poly1305, blob `0x01 ‖ kid ‖ nonce ‖ ct`, associated data binding table, row and owning
+  columns. `needs_reentry` instead of failing. Offline rotation with crash recovery that runs before
+  any key is generated.
+- `credentials` table and `/admin/credentials` routes.
+
+### 3.9 `outbound` — every request the server makes (B §12; TS §10.4)
+- One client: `http`/`https` only, no environment proxy, the IP checked after DNS against TS
+  §10.4's list, at most 5 redirects each checked, credential headers dropped on a host change,
+  connect/TLS/header/whole-request timeouts, body caps.
+- Two flavours: user-supplied URLs (never local) and admin integrations (local only for hosts in
+  `<APP>_OUTBOUND_ALLOW`).
+- Fixed error texts to people; remote detail to the log.
+
+### 3.10 `jobs` — the queue and scheduler (B §12; TS §10.2, §10.9)
+- `jobs` table; claim in one short transaction; 2-minute lease renewed every 40 s; a lost lease
+  cancels the handler; fenced commit (`WHERE id = ? AND status = 'running' AND leased_by = ?`) in the
+  same transaction as the result; back-off `min(30s · 2^(attempts−1), 1h)`; unknown kind fails at
+  once; `dedupe_key` with `ON CONFLICT DO NOTHING`; payloads never hold secrets.
+- Apps register handlers by kind. The crate has `notify`, `backup_db`, `cleanup`.
+- A scheduler (startup, then every minute, in the home time zone) that apps give daily or periodic
+  producers to.
+
+### 3.11 `drafts` — drafts and approval (B §8; TS §12.1, §12.4 proposals)
+- `drafts` table and routes; unknown `record_type` refused at creation; a token sees only its own;
+  Approve needs `write` and a non-reader and calls the registered type's create, edit or link with
+  every check; a failed check keeps the draft.
+
+### 3.12 `interop` — cards, links, backlinks, peer cards (B §6; TS §12.4, §8 Interop)
+- `GET /cards/{ref}`, `POST /cards` (1–100 refs), built by each type's card builder, hidden equals
+  missing, batches leave hidden and missing out alike.
+- `record_links` and `GET /links?ref=` (`links`, `linked_from`), with the audience rule as a hook
+  the app's types supply.
+- `POST /backlinks` (always `202`, 60 a minute per token), `record_backlinks`, `GET /peer-cards`
+  through the outbound client with stored `peer_app` credentials.
+- Card format: TimeStamp's, with `household` for `archive` until contract v0 decides.
+
+### 3.13 `files` — content-addressed files (B §11; TS §10.6)
+- `files/ab/cd/<sha256>`, a `files` table (hash, bytes, detected type, references); plain upload up
+  to 64 MiB with optional `expect_sha256`; serving with the owning record's check, one identical
+  `404`, type from the bytes, `nosniff`, `sandbox` CSP, `private` caching. tus 1.0.0 is a later
+  addition when an app needs it.
+
+### 3.14 `notify` — channels and delivery (B §10; TS §7)
+- `notification_channels` (encrypted config), `email`, `nostr_dm` (NIP-17 from
+  `secrets/nostr.key`), `shoutrrr` (telegram, discord, pushover, slack), `webhook` (ntfy, gotify,
+  matrix through the outbound client); a channel counts after a confirmed test; `delivery failed` as
+  the only error text; apps register their events, `backup_failure` is built in and on.
+
+### 3.15 `backup` — backups, restore, export (B §13)
+- Nightly `VACUUM INTO`, 14 kept (configurable), `backup_failure` on error; restore sets a new
+  `sync_epoch`; export of what a person may see as JSON plus files, never secrets, tokens or
+  channels; offline backups to the person's `age` key with a printed recovery kit made in the
+  browser.
+
+### 3.16 `cli` — commands (B §13)
+- `serve`, `bootstrap`, `check`, `backup`, `restore`, `export`, `reclaim <username>`,
+  `secrets rotate-key`, `mcp`; flags in any order; all take the lock; a missing data path is
+  refused with no side effects. Apps add their own subcommands.
+
+### 3.17 `mcp` — the MCP server (B §14; TS §9, §12.3)
+- stdio (`<app> mcp`) and HTTP `/mcp` with an `mcp` token; the six common tools (`search`, `get`,
+  `get_card`, `list_links`, `recent_changes`, `create_draft`), each a call to its route with the
+  agent's token; results carry the "data, not instructions" notice; no hard delete. Apps register
+  their own tools the same way.
+
+### 3.18 `testkit` — shared test support (feature `testkit`)
+- A test server on a temp data folder with a fake clock, mailer and outbound allowlist (TS §10.8's
+  seams); callers of every kind (owner, contributor, reader, other household, admin, each token
+  kind); the hidden-equals-missing sweep and route-class sweep, driven by the app's route table and
+  record registry, each with a floor; the kill-loop and restore drills, run against the app's real
+  binary. Apps use these for their own `INVARIANTS.md` tests.
+
+## 4. What stays in each app
+
+Record tables and migrations, `RecordType` implementations, extra routes, cards, MCP tools, job
+kinds and notification events, the relay importer and its mapping, integrations, serving the web
+app, and its own `SCHEMA.md` / `INVARIANTS.md`.
+
+## 5. Versioning
+
+Semver from 0.1.0. A change to anything BACKEND makes normative is proposed in homebrew-transition
+first, then made here with its test in the same commit. Each app pins a version; a release notes
+which apps must follow.
+
+## 6. Tests
+
+Every rule in BACKEND §16 that the crate owns has tests in the crate, run against
+`examples/notes` (a minimal app with one record type and one child type, so parent cascades and the
+feed are exercised). Ported TimeStamp tests keep their TimeStamp name with `ts_` in front so the
+lineage is clear:
+
+| BACKEND rule | Ported from TimeStamp (INVARIANTS "Which tests enforce which rule") |
+|---|---|
+| 1 Hidden is missing | `TestInvPrivHiddenEqualsMissingSweep`, `TestInvPrivSweepCoversEveryRoute`, `TestInvAuthR4MalformedJSONHidesGoTypes` |
+| 2 Derived follows source | `TestInvP4CardsHiddenEqualsMissing`, `TestInvP4LinksNeverNameHidden`, `TestInvP4LinkAudienceRule`, `TestInvP4ChangesRevealNothingHidden` |
+| 3 Import IDs | `TestInvPrivExternalIDNoCrossOwnerLeakOrOracle`, `TestInvPrivR4NarrowingNeverCollidesOnImportIDs`, `TestInvPrivR4ImporterRetryAfterNarrowing` |
+| 4 Unknown fields | `TestInvStoreUnknownFieldsSurviveRewrites` (as database rows) |
+| 5 Validate first | `TestInvPrivInvalidInputRejectedWithoutDiskChanges`, failure injection on every write path |
+| 6 Tokens can't become people | `TestInvAuthInvitationAcceptNeverTurnsTokensIntoSessions`, `TestInvAuthTokenMintingRules`, `TestInvP3MCPOnlyAcceptsMCPKeys`, `TestInvP4ProposalsChangeNothingUntilApproved` |
+| 7 Routes classified | `TestInvAuthRouteTableCoversEveryRegisteredRoute`, `TestInvAuthRouteClassSweep` |
+| 8 Step-up, removal | `TestInvAuthCredentialChangesRequireStepUp`, `TestInvAuthR4StepUpProofBinding`, `TestInvAuthKeyRemovalEndsItsSessionsAndMintedTokens`, `TestInvAuthPasswordChangeRevokesOthersKeepsCurrent`, `TestInvAuthR4DeviceRevocation` |
+| 9 Own URL | `TestInvAuthNIP98SignInURLBinding`, `TestInvAuthNIP98RequestAuth` |
+| 10 Limiter | every test in TS INVARIANTS rule 17, the drills included |
+| 11 Cookie writes | `TestInvAuthCookieWritesRequireOriginAndJSON`, `TestInvAuthLoginAndSignInRejectCrossSite`, `TestInvAuthLogoutAndExpiry` |
+| 12 Secrets | `TestInvP2SecCredentialsEncryptedAndBoundToRow`, `TestInvP2SecMissingServerKeyFailsClosedNotDown`, `TestInvP2SecRotationCrashRecovery`, `TestInvP2SecCLIRotateKey`, `TestInvP2SecExportNeverCarriesSecrets` |
+| 13 Jobs | `TestInvP2JobLeaseFencing`, `TestInvP2JobRequeueSweep` |
+| 14 Outbound | `TestInvP2OutIPAllowedTable`, `TestInvP2OutNoEnvProxy`, `TestInvP2OutUserClientBlocksLoopback`, `TestInvP2OutAdminClientAllowlist`, `TestInvP2OutRedirects`, `TestInvP2OutChannelSchemes`, `TestInvP2OutChannelErrorsDontEcho` |
+| 15 Email | `TestInvP2MailResetAlwaysSame202AndCapsSends`, `TestInvP2MailResetConfirmRevokesEverything` |
+| 16 Migrations | a crash between applying and recording each migration, then a clean start |
+| 17 Restore | `TestDrillRestore` |
+| 18 Kill -9 | `TestDrillSIGKILLLoop` (≥ 200 kills, integrity check and counts after each restart) |
+| 19 Floors | in every sweep and drill |
+| Feed | `TestInvP4SyncCopyMatchesTheList`, `TestInvP4ChangesCursors`, `TestInvP4ChangesStartNow` |
+
+TimeStamp tests about plain folders, reindex, media, transcription, world days and legacy release
+are not ported: those are TimeStamp's own (B §2, second column).
+
+Slow drills sit behind the `drills` feature: `cargo test --features drills -- --test-threads=1`.
