@@ -1,0 +1,29 @@
+[package]
+name = "notes"
+version = "0.1.0"
+edition = "2021"
+description = "A minimal app on homebrew-server: one record type and one child type, used to test the crate."
+license = "MIT"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "notes"
+path = "src/main.rs"
+
+[features]
+drills = ["homebrew-server/drills"]
+
+[dependencies]
+homebrew-server = { path = "../..", features = ["testkit"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[dev-dependencies]
+nostr = { version = "0.44", default-features = false, features = ["std", "nip44", "nip59"] }
+rand = "0.8"
+time = "0.3"
+rusqlite = { version = "0.32", features = ["bundled"] }

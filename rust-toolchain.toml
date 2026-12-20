@@ -1,0 +1,4 @@
+[toolchain]
+# Pinned so a new Rust release cannot turn new clippy lints into CI failures; bump on purpose.
+channel = "1.93.1"
+components = ["clippy"]
