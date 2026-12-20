@@ -23,6 +23,9 @@ use crate::secrets::Secrets;
 pub type SchedulerProducer =
     Arc<dyn Fn(&State, &rusqlite::Transaction<'_>, time::OffsetDateTime) -> rusqlite::Result<()> + Send + Sync>;
 
+/// An app's own consistency check for `check`: one line per problem found (none: all good).
+pub type AppCheck = Arc<dyn Fn(&State, &rusqlite::Connection) -> rusqlite::Result<Vec<String>> + Send + Sync>;
+
 /// Everything an app tells the crate about itself.
 pub struct App {
     /// Short name: refs (`<name>:<type>:<id>`), cookies, env prefix, file names.
@@ -41,9 +44,11 @@ pub struct App {
     pub mcp_tools: Vec<McpTool>,
     pub scheduler: Vec<SchedulerProducer>,
     /// A page path for a record's card URL: `/{household}/{plural}/{id}` unless the app says.
-    pub card_url: Option<Arc<dyn Fn(&str, &RecordType, &str) -> String + Send + Sync>>,
+    pub card_url: Option<Arc<dyn Fn(&str, &RecordType, &crate::records::Record) -> String + Send + Sync>>,
     /// `(table, column)` pairs naming files by sha256, so cleanup keeps what is used.
     pub file_refs: Vec<(&'static str, &'static str)>,
+    /// Extra checks `check` runs after the crate's own (B §13).
+    pub checks: Vec<AppCheck>,
 }
 
 impl App {
@@ -62,6 +67,7 @@ impl App {
             scheduler: vec![],
             card_url: None,
             file_refs: vec![],
+            checks: vec![],
         }
     }
 

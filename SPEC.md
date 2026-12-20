@@ -281,9 +281,38 @@ the other apps are to follow.
 - **Name ban.** `tests/no_app_names.rs` fails the build if `src/` names a suite app, an app record
   type as a quoted name or in a ref, or an app route.
 - **Not built in M1** (an app needs them first): tus uploads, offline `age`-encrypted backups and
-  the printed recovery kit (the `backup_age_recipient` column exists, nothing uses it yet), and the
-  `openapi` drift helper. Device pairing and `GET /peer-cards` are built but have no tests of their
-  own yet. No §16 rule depends on any of these; they are M2 work or later.
+  the printed recovery kit (the `backup_age_recipient` column exists, nothing uses it yet). Device
+  pairing and `GET /peer-cards` are built but have no tests of their own yet. No §16 rule depends
+  on any of these. (The `openapi` drift helper was built in M2; see below.)
+
+### Added for CypherLog (M2, 20 Dec 2026)
+
+CypherLog is the first app on the crate. What it needed, none of it naming the app:
+
+- **Record hooks.** `WriteCtx.before` is the record as it was (edit, soft delete, restore), `None`
+  on create. `after_hard_delete(tx, state, record)` runs before the row goes (an app's own side
+  tables). `list_filter(state, key, value)` gives an app its own list filters (a filter through a
+  link or a parent's column); a key it doesn't know stays a `400`. `card(tx, state, caller, type,
+  record)` takes the caller, so a card's counts and dates cover only what that caller can see
+  (rule 2). `records::visible_in` is public, for an app's own visibility-checked routes.
+- **`App.card_url`** gets the record rather than its id, so a child's card can open its parent's
+  page.
+- **`App.checks`**: an app's own consistency checks, run by `check` after the crate's; each returns
+  one line per problem, and any line fails the check.
+- **List paging fix.** The list cursor carries its sort value's SQLite type. It used to carry text,
+  and an integer sort column (`position`) never compares equal or greater to text, so paging
+  stopped after the first page whenever a type sorted by a number. CypherLog's kill drill found
+  it; its `TestListsPageCompletely` guards it. The notes example sorts only by text.
+- **Import IDs keyed by creator** (CypherLog P7, accepted by Sam 20 Dec 2026). Every record table
+  has a column `creator_user_id TEXT NOT NULL REFERENCES users(id)`, the person behind the creating
+  credential, and the `external_id` index and lookup are per (household, creator) rather than
+  (household, owner). For a top-level record these are the same person. They differ for an app
+  whose children take their parent's owner, where keying by owner let another member's hidden
+  record answer for an import ID (rule 3). BACKEND §4 says "owner"; changing its wording would be
+  a proposal in homebrew-transition.
+- **`openapi` helpers** in the testkit: `openapi_doc(app, routes, describe)` writes an OpenAPI 3.1
+  document with each operation's credential in `x-access`, and `openapi_drift(doc, routes)` lists
+  every (method, path, credential) that differs. Summaries are free text and not compared.
 
 ### Test names
 

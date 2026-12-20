@@ -4,6 +4,8 @@
 
 use homebrew_server::db::Migration;
 use homebrew_server::records::{CardParts, EditPolicy, Field, Kind, Record, RecordHooks, RecordType};
+use homebrew_server::auth::Caller;
+use homebrew_server::server::State;
 use homebrew_server::App;
 use rusqlite::Transaction;
 
@@ -24,6 +26,7 @@ CREATE TABLE notes (
   updated_by       TEXT NOT NULL,
   external_id      TEXT,
   extensions_json  TEXT NOT NULL DEFAULT '{}',
+  creator_user_id  TEXT NOT NULL REFERENCES users(id),
   title            TEXT NOT NULL,
   body             TEXT,
   pinned           INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
@@ -31,7 +34,7 @@ CREATE TABLE notes (
   related_note_id  TEXT,
   tags_json        TEXT NOT NULL DEFAULT '[]'
 );
-CREATE UNIQUE INDEX idx_notes_external_id ON notes (household_id, owner_user_id, external_id)
+CREATE UNIQUE INDEX idx_notes_external_id ON notes (household_id, creator_user_id, external_id)
   WHERE external_id IS NOT NULL AND deleted_utc IS NULL;
 CREATE UNIQUE INDEX idx_notes_change_seq ON notes (change_seq);
 CREATE INDEX idx_notes_list ON notes (household_id, deleted_utc, created_utc DESC, id DESC);
@@ -50,12 +53,13 @@ CREATE TABLE items (
   updated_by       TEXT NOT NULL,
   external_id      TEXT,
   extensions_json  TEXT NOT NULL DEFAULT '{}',
+  creator_user_id  TEXT NOT NULL REFERENCES users(id),
   note_id          TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
   text             TEXT NOT NULL,
   done             INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1)),
   position         INTEGER NOT NULL DEFAULT 0
 );
-CREATE UNIQUE INDEX idx_items_external_id ON items (household_id, owner_user_id, external_id)
+CREATE UNIQUE INDEX idx_items_external_id ON items (household_id, creator_user_id, external_id)
   WHERE external_id IS NOT NULL AND deleted_utc IS NULL;
 CREATE UNIQUE INDEX idx_items_change_seq ON items (change_seq);
 CREATE INDEX idx_items_note ON items (note_id, position);
@@ -65,7 +69,7 @@ CREATE INDEX idx_items_note ON items (note_id, position);
 struct NoteHooks;
 
 impl RecordHooks for NoteHooks {
-    fn card(&self, _tx: &Transaction<'_>, _rt: &RecordType, rec: &Record) -> CardParts {
+    fn card(&self, _tx: &Transaction<'_>, _s: &State, _caller: &Caller, _rt: &RecordType, rec: &Record) -> CardParts {
         let tags = rec.fields.get("tags").and_then(|t| t.as_array()).map(|a| a.len()).unwrap_or(0);
         CardParts {
             title: rec.str("title").unwrap_or("").to_string(),

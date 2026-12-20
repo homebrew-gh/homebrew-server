@@ -632,3 +632,64 @@ pub async fn hidden_equals_missing_sweep(ts: &TestServer, w: &HiddenWorld) -> us
     }
     n
 }
+
+// ---- docs/openapi.json (B §6) ----
+
+/// The credential a route needs, as `docs/openapi.json` names it in `x-access`.
+pub fn access_name(a: Access) -> String {
+    match a {
+        Access::Public => "public".into(),
+        Access::PublicCookieWrite => "public, sets cookies".into(),
+        Access::Session => "session".into(),
+        Access::Admin => "admin".into(),
+        Access::Token(s) => format!("token:{}", s.as_str()),
+    }
+}
+
+/// An OpenAPI 3.1 document for the registered routes: each operation names its credential in
+/// `x-access`. `describe` gives a summary for each (method, path); the drift check ignores it.
+pub fn openapi_doc(app: &App, routes: &[RouteEntry], describe: impl Fn(&str, &str) -> String) -> Value {
+    let mut paths = serde_json::Map::new();
+    let mut sorted: Vec<&RouteEntry> = routes.iter().collect();
+    sorted.sort_by(|a, b| (&a.path, a.method.as_str()).cmp(&(&b.path, b.method.as_str())));
+    for e in sorted {
+        let params: Vec<Value> = e
+            .path
+            .split('/')
+            .filter_map(|seg| seg.strip_prefix('{').and_then(|x| x.strip_suffix('}')))
+            .map(|name| json!({"name": name, "in": "path", "required": true, "schema": {"type": "string"}}))
+            .collect();
+        let op_id = format!("{}{}", e.method.as_str().to_ascii_lowercase(), e.path.replace("/api/v1", "").replace(['{', '}'], "").replace(['/', '-', '.'], "_"));
+        let mut op = json!({"operationId": op_id, "summary": describe(e.method.as_str(), &e.path), "x-access": access_name(e.access)});
+        if !params.is_empty() {
+            op["parameters"] = Value::Array(params);
+        }
+        let entry = paths.entry(e.path.clone()).or_insert_with(|| json!({}));
+        entry[e.method.as_str().to_ascii_lowercase()] = op;
+    }
+    json!({
+        "openapi": "3.1.0",
+        "info": {"title": format!("{} API", app.name), "version": app.version},
+        "paths": Value::Object(paths),
+    })
+}
+
+/// Every (method, path, x-access) that differs between a stored `openapi.json` and the routes.
+/// Empty: no drift. Summaries and anything else in the file are free text and not compared.
+pub fn openapi_drift(doc: &Value, routes: &[RouteEntry]) -> Vec<String> {
+    let mut want = std::collections::BTreeSet::new();
+    for e in routes {
+        want.insert(format!("{} {} [{}]", e.method, e.path, access_name(e.access)));
+    }
+    let mut have = std::collections::BTreeSet::new();
+    if let Some(paths) = doc["paths"].as_object() {
+        for (p, ops) in paths {
+            for (m, op) in ops.as_object().into_iter().flatten() {
+                have.insert(format!("{} {p} [{}]", m.to_ascii_uppercase(), op["x-access"].as_str().unwrap_or("?")));
+            }
+        }
+    }
+    let mut out: Vec<String> = want.difference(&have).map(|x| format!("not in openapi.json: {x}")).collect();
+    out.extend(have.difference(&want).map(|x| format!("in openapi.json but not served: {x}")));
+    out
+}

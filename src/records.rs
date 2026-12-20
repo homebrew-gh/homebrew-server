@@ -179,6 +179,8 @@ pub struct WriteCtx<'a> {
     pub caller: &'a Caller,
     pub household: &'a Household,
     pub today: String,
+    /// The record as it was before this write: `None` on create.
+    pub before: Option<&'a Record>,
 }
 
 /// Rules the crate leaves to the app.
@@ -194,6 +196,16 @@ pub trait RecordHooks: Send + Sync {
     /// After the row is written (same transaction): update other rows that depend on it.
     fn after_write(&self, _tx: &Transaction<'_>, _ctx: &WriteCtx<'_>, _rec: &Record) -> ApiResult<()> {
         Ok(())
+    }
+    /// After a hard delete of this record (its children each get their own call first), in the same
+    /// transaction: remove app rows that belong to it, or update what depended on it.
+    fn after_hard_delete(&self, _tx: &Transaction<'_>, _s: &State, _rec: &Record) -> ApiResult<()> {
+        Ok(())
+    }
+    /// A list filter the app handles itself (`?covers=<ref>`): a SQL condition on the table aliased
+    /// `r`, with its parameters. `None`: not this app's filter (it is ignored).
+    fn list_filter(&self, _s: &State, _key: &str, _value: &str) -> Option<ApiResult<(String, Vec<SqlValue>)>> {
+        None
     }
     /// Body keys the app handles itself (`files`), passed to `write_extras` after the row exists.
     fn extra_keys(&self) -> &'static [&'static str] {
@@ -213,8 +225,9 @@ pub trait RecordHooks: Send + Sync {
     fn read_extras(&self, _tx: &Transaction<'_>, _rec: &Record, _out: &mut Map<String, Value>) -> rusqlite::Result<()> {
         Ok(())
     }
-    /// The card's content. Default: the first text field, no summary.
-    fn card(&self, _tx: &Transaction<'_>, rt: &RecordType, rec: &Record) -> CardParts {
+    /// The card's content. Default: the first text field, no summary. Anything counted, summed or
+    /// named from other records must be limited to what `caller` can see (B §16 rule 2).
+    fn card(&self, _tx: &Transaction<'_>, _s: &State, _caller: &Caller, rt: &RecordType, rec: &Record) -> CardParts {
         let title = rt
             .fields
             .iter()
@@ -783,14 +796,17 @@ pub fn create(
         Some(Value::String(e)) if valid_external_id(e) => Some(e.clone()),
         _ => return Err(ApiError::Validation("external_id".into())),
     };
-    // Import IDs (TS §8 mechanism 4): per (household, owner), whatever the visibility.
+    // Import IDs (TS §8 mechanism 4): per (household, creator), whatever the visibility. The
+    // creator is the person behind the credential; for a top-level record that is its owner, but
+    // a child takes its parent's owner, and keying by owner would let another member's hidden
+    // record answer for it (rule 3).
     if let Some(e) = &external_id {
         let sql = format!(
-            "SELECT {} FROM {} WHERE household_id = ?1 AND owner_user_id = ?2 AND external_id = ?3 AND deleted_utc IS NULL",
+            "SELECT {} FROM {} WHERE household_id = ?1 AND creator_user_id = ?2 AND external_id = ?3 AND deleted_utc IS NULL",
             rt.select_cols(),
             rt.table
         );
-        let existing = tx.query_row(&sql, params![h.id, owner, e], |r| row_to_record(rt, r)).optional()?;
+        let existing = tx.query_row(&sql, params![h.id, caller.user_id, e], |r| row_to_record(rt, r)).optional()?;
         if let Some(rec) = existing {
             return if can_see(tx, caller, &rec)? { Ok(Created::Existing(rec)) } else { Err(ApiError::Conflict) };
         }
@@ -833,7 +849,7 @@ pub fn create(
     };
     rt.hooks.validate(&values)?;
     check_refs(tx, s, caller, rt, &values, &visibility, &owner, &h.id)?;
-    let wctx = WriteCtx { state: s, caller, household: h, today: s.today() };
+    let wctx = WriteCtx { state: s, caller, household: h, today: s.today(), before: None };
     rt.hooks.derive(tx, &wctx, &mut values)?;
     let id = crate::util::new_id();
     let seq = next_change_seq(tx)?;
@@ -860,6 +876,8 @@ pub fn create(
         let v = values.get(f.name).cloned().unwrap_or(Value::Null);
         vals.push(if f.derived { json_to_sql(f, &v) } else { check_value(f, &v)?.unwrap_or(SqlValue::Null) });
     }
+    cols.push("creator_user_id".into());
+    vals.push(SqlValue::Text(caller.user_id.clone()));
     let ph = (1..=cols.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
     tx.execute(&format!("INSERT INTO {} ({}) VALUES ({ph})", rt.table, cols.join(", ")), params_from_iter(vals))
         .map_err(constraint_conflict)?;
@@ -1118,7 +1136,7 @@ pub fn edit(
         }
     }
     check_refs(tx, s, caller, rt, &changed_refs, &vis_after, &rec.owner_user_id, &h.id)?;
-    let wctx = WriteCtx { state: s, caller, household: h, today: s.today() };
+    let wctx = WriteCtx { state: s, caller, household: h, today: s.today(), before: Some(rec) };
     rt.hooks.derive(tx, &wctx, &mut values)?;
     let mut ext = rec.extensions.clone();
     for (k, v) in unknown {
@@ -1173,7 +1191,7 @@ pub fn soft_delete(tx: &Transaction<'_>, s: &State, caller: &Caller, h: &Househo
     }
     let now = s.now();
     soft_delete_inner(tx, s, rt, rec, &now, &caller.provenance())?;
-    let wctx = WriteCtx { state: s, caller, household: h, today: s.today() };
+    let wctx = WriteCtx { state: s, caller, household: h, today: s.today(), before: Some(rec) };
     if let Some(r) = load(tx, rt, &rec.id)? {
         rt.hooks.after_write(tx, &wctx, &r)?;
     }
@@ -1213,7 +1231,7 @@ pub fn restore(tx: &Transaction<'_>, s: &State, caller: &Caller, h: &Household, 
     }
     restore_inner(tx, s, rt, rec, &when, &caller.provenance())?;
     let r = load(tx, rt, &rec.id)?.ok_or(ApiError::NotFound)?;
-    let wctx = WriteCtx { state: s, caller, household: h, today: s.today() };
+    let wctx = WriteCtx { state: s, caller, household: h, today: s.today(), before: Some(rec) };
     rt.hooks.after_write(tx, &wctx, &r)?;
     Ok(r)
 }
@@ -1223,10 +1241,11 @@ fn restore_inner(tx: &Transaction<'_>, s: &State, rt: &RecordType, rec: &Record,
         let taken: Option<i64> = tx
             .query_row(
                 &format!(
-                    "SELECT 1 FROM {} WHERE household_id = ?1 AND owner_user_id = ?2 AND external_id = ?3 AND deleted_utc IS NULL AND id <> ?4",
-                    rt.table
+                    "SELECT 1 FROM {t} WHERE household_id = ?1 AND external_id = ?2 AND deleted_utc IS NULL AND id <> ?3
+                       AND creator_user_id = (SELECT creator_user_id FROM {t} WHERE id = ?3)",
+                    t = rt.table
                 ),
-                params![rec.household_id, rec.owner_user_id, e, rec.id],
+                params![rec.household_id, e, rec.id],
                 |r| r.get(0),
             )
             .optional()?;
@@ -1287,10 +1306,14 @@ fn hard_delete_inner(tx: &Transaction<'_>, s: &State, rt: &RecordType, rec: &Rec
     }
     tx.execute("DELETE FROM record_links WHERE from_type = ?1 AND from_id = ?2", params![rt.name, rec.id])?;
     tx.execute("DELETE FROM record_links WHERE to_ref = ?1", [s.ref_of(rt.name, &rec.id)])?;
+    rt.hooks.after_hard_delete(tx, s, rec)?;
     tx.execute(&format!("DELETE FROM {} WHERE id = ?1", rt.table), [&rec.id])?;
     record_removal(tx, s, rt, rec, "hard_delete")?;
     Ok(())
 }
+
+/// Query keys every list takes; never handed to an app's `list_filter`.
+const LIST_PARAMS: &[&str] = &["limit", "cursor", "include_archived", "deleted"];
 
 // ---- Routes ----
 
@@ -1315,15 +1338,29 @@ fn rt_of<'a>(s: &'a State, name: &str) -> &'a RecordType {
 }
 
 /// The list cursor: base64url of `<sort value>|<id>`.
-fn encode_list_cursor(v: &str, id: &str) -> String {
+/// A list cursor carries the sort value with its SQLite type: the keyset comparison must compare
+/// like with like, or an integer column (`position`) never matches a text cursor and paging stops.
+fn encode_list_cursor(v: &SqlValue, id: &str) -> String {
+    let v = match v {
+        SqlValue::Integer(i) => format!("i:{i}"),
+        SqlValue::Real(f) => format!("r:{f}"),
+        SqlValue::Text(t) => format!("t:{t}"),
+        _ => "t:".to_string(),
+    };
     crate::util::b64url(format!("{v}|{id}").as_bytes())
 }
 
-fn decode_list_cursor(c: &str) -> Option<(String, String)> {
+fn decode_list_cursor(c: &str) -> Option<(SqlValue, String)> {
     let raw = String::from_utf8(crate::util::b64url_decode(c)?).ok()?;
     let (v, id) = raw.rsplit_once('|')?;
     uuid::Uuid::parse_str(id).ok()?;
-    Some((v.to_string(), id.to_string()))
+    let v = match v.split_at_checked(2)? {
+        ("i:", n) => SqlValue::Integer(n.parse().ok()?),
+        ("r:", n) => SqlValue::Real(n.parse().ok().filter(|f: &f64| f.is_finite())?),
+        ("t:", t) => SqlValue::Text(t.to_string()),
+        _ => return None,
+    };
+    Some((v, id.to_string()))
 }
 
 type Q = Query<std::collections::HashMap<String, String>>;
@@ -1376,17 +1413,27 @@ async fn list_route(AxState(s): AxState<State>, Extension(ctx): Extension<Ctx>, 
                     p.push(sv);
                 }
             }
+            for (k, v) in q.iter() {
+                if rt.filters.contains(&k.as_str()) || LIST_PARAMS.contains(&k.as_str()) {
+                    continue;
+                }
+                if let Some(r) = rt.hooks.list_filter(&st, k, v) {
+                    let (cond, ps) = r?;
+                    wh.push(cond);
+                    p.extend(ps);
+                }
+            }
             let ord = rt.order.column;
             let (cmp, dir) = if rt.order.desc { ("<", "DESC") } else { (">", "ASC") };
             if let Some((cv, cid)) = &cursor {
                 wh.push(format!("(COALESCE(r.{ord}, '') {cmp} ? OR (COALESCE(r.{ord}, '') = ? AND r.id {cmp} ?))"));
-                p.push(SqlValue::Text(cv.clone()));
-                p.push(SqlValue::Text(cv.clone()));
+                p.push(cv.clone());
+                p.push(cv.clone());
                 p.push(SqlValue::Text(cid.clone()));
             }
             let cols = rt.select_cols().split(", ").map(|c| format!("r.{c}")).collect::<Vec<_>>().join(", ");
             let sql = format!(
-                "SELECT {cols}, CAST(COALESCE(r.{ord}, '') AS TEXT) FROM {} r WHERE {} ORDER BY COALESCE(r.{ord}, '') {dir}, r.id {dir} LIMIT {}",
+                "SELECT {cols}, COALESCE(r.{ord}, '') FROM {} r WHERE {} ORDER BY COALESCE(r.{ord}, '') {dir}, r.id {dir} LIMIT {}",
                 rt.table,
                 wh.join(" AND "),
                 limit + 1
@@ -1394,7 +1441,7 @@ async fn list_route(AxState(s): AxState<State>, Extension(ctx): Extension<Ctx>, 
             let mut stmt = tx.prepare(&sql)?;
             let ncol = COMMON_COLUMNS.len() + rt.fields.len();
             let rows = stmt
-                .query_map(params_from_iter(p), |r| Ok((row_to_record(rt, r)?, r.get::<_, String>(ncol)?)))?
+                .query_map(params_from_iter(p), |r| Ok((row_to_record(rt, r)?, r.get::<_, SqlValue>(ncol)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
             let more = rows.len() as i64 > limit;
             let mut out = vec![];
@@ -1416,7 +1463,7 @@ async fn list_route(AxState(s): AxState<State>, Extension(ctx): Extension<Ctx>, 
 }
 
 /// Load a record by id in a household the caller uses; hidden equals missing.
-fn visible_in(tx: &Transaction<'_>, caller: &Caller, h: &Household, rt: &RecordType, id: &str) -> ApiResult<Record> {
+pub fn visible_in(tx: &Transaction<'_>, caller: &Caller, h: &Household, rt: &RecordType, id: &str) -> ApiResult<Record> {
     if uuid::Uuid::parse_str(id).is_err() {
         return Err(ApiError::NotFound);
     }
@@ -1604,7 +1651,7 @@ async fn search_route(AxState(s): AxState<State>, Extension(ctx): Extension<Ctx>
                     let rec = rec?;
                     let hay = rt.hooks.search_text(rt, &rec).to_lowercase();
                     if words.iter().all(|w| hay.contains(w)) {
-                        out.push((rec.updated_utc.clone(), crate::interop::card_json(tx, &st, rt, &rec, &h.slug)));
+                        out.push((rec.updated_utc.clone(), crate::interop::card_json(tx, &st, &caller, rt, &rec, &h.slug)));
                         if out.len() >= 1000 {
                             break;
                         }

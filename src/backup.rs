@@ -189,6 +189,20 @@ pub fn check(s: &State) -> (Vec<String>, bool) {
             ok = false;
         }
         out.push(format!("files: {} stored, {bad} missing or damaged", shas.len()));
+        for f in &s.app.checks {
+            match f(s, c) {
+                Ok(problems) => {
+                    if !problems.is_empty() {
+                        ok = false;
+                    }
+                    out.extend(problems);
+                }
+                Err(e) => {
+                    ok = false;
+                    out.push(format!("app check failed: {e}"));
+                }
+            }
+        }
     });
     (out, ok)
 }
