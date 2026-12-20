@@ -50,7 +50,7 @@ Each module names the BACKEND section it builds and the TimeStamp text it ports.
   `staging/`, `backups/` and `secrets/` are on one filesystem.
 - `<app>.lock`: one process per data folder, for `serve` and every CLI command.
 - Crash-safe file writes: temporary name, `fsync`, rename, `fsync` of the folder.
-- `Config` with the app's prefix (`<APP>_DATA`, `_LISTEN`, `_PUBLIC_URL`, `_TRUSTED_PROXIES`,
+- `Config` with the app's prefix (`<APP>_DATA`, `_LISTEN`, `_PUBLIC_URL`, `_ALSO_URLS`, `_TRUSTED_PROXIES`,
   `_SMTP_*`, `_OUTBOUND_ALLOW`, `_PEER_<NAME>_URL`, `_TIMEZONE`), from flags and environment.
 
 ### 3.2 `db` — store and migrations (B §2, §14)
@@ -83,8 +83,8 @@ Each module names the BACKEND section it builds and the TimeStamp text it ports.
   while signed in mints nothing; accepting into a household you're already in is `409`.
 
 ### 3.5 `auth` — sign-in, tokens, devices, limiter, step-up (B §5; TS §8 mechanisms 1–3, §10.7)
-- Nostr sign-in by challenge (NIP-98 kind 27235, 60-second window, single use, `u` equal to the
-  configured public URL); per-request NIP-98 with body hash and a 120-second replay memory that
+- Nostr sign-in by challenge (NIP-98 kind 27235, 60-second window, single use, `u` equal to one of
+  the server's URLs); per-request NIP-98 with body hash and a 120-second replay memory that
   also rejects events signed before the server started.
 - Password sign-in (argon2id) through **one limiter**: per address (IPv4 /32, IPv6 /64), per
   account, per trusted device; reserved atomically before argon2; failure buckets never evicted
@@ -262,6 +262,10 @@ the other apps are to follow.
   nothing new can be stored) and the server keeps serving, the same as a missing key. **(B)**
 - **Outbound.** The blocked list adds `100::/64` (discard) and `3fff::/20` (documentation) to TS
   §10.4's. "At most 5 redirects" means the sixth is refused.
+- **Several addresses.** `_PUBLIC_URL` is the primary URL, used to build links;
+  `_ALSO_URLS` (comma-separated) lists the other addresses the same server answers at. A cookie
+  write's `Origin` may be any of their origins, and a NIP-98 `u` may be any of them followed by the
+  path and query. **(B)**
 - **Cookie writes.** A request that carries an `Authorization` header is judged by that header, not
   by cookie-write rules, even on a public route (an invitation accepted with NIP-98 has no cookie).
 - **Backups.** `backup` from the CLI always makes a new `<app>-manual-<UTC time>.db`; only the nightly
@@ -310,6 +314,11 @@ CypherLog is the first app on the crate. What it needed, none of it naming the a
   whose children take their parent's owner, where keying by owner let another member's hidden
   record answer for an import ID (rule 3). BACKEND §4 says "owner"; changing its wording would be
   a proposal in homebrew-transition.
+- **Several addresses** (CypherLog P8, asked for by Sam 20 Dec 2026). `Config::also_urls`
+  (`<APP>_ALSO_URLS`) lists the other addresses a server answers at; a StartOS box has a LAN, a
+  tunnel and a Tor address at once. Cookie writes accept any of their origins and NIP-98 `u` any of
+  them (see §3.5). BACKEND §3 / rule 11 say one public URL; changing that wording would be a
+  proposal in homebrew-transition. CypherLog's `TestInvEveryConfiguredAddressIsOwn` guards it.
 - **`openapi` helpers** in the testkit: `openapi_doc(app, routes, describe)` writes an OpenAPI 3.1
   document with each operation's credential in `x-access`, and `openapi_drift(doc, routes)` lists
   every (method, path, credential) that differs. Summaries are free text and not compared.

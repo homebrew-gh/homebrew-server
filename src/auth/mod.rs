@@ -174,7 +174,7 @@ fn json_list(s: &str) -> Vec<String> {
 pub async fn resolve(
     state: &State,
     method: &Method,
-    url: &str,
+    urls: &[String],
     headers: &HeaderMap,
     body_hash: &str,
 ) -> Result<Option<(Caller, bool)>, ()> {
@@ -187,7 +187,7 @@ pub async fn resolve(
             let v = nip98::verify_header(
                 auth,
                 &nip98::Expect {
-                    url,
+                    urls,
                     method: method.as_str(),
                     now,
                     window: 60,
@@ -492,7 +492,7 @@ pub async fn step_up(state: &State, ctx: &Ctx, body: &Map<String, Value>, user_i
         let now = state.clock.unix();
         let v = nip98::verify_header(
             hv,
-            &nip98::Expect { url: &ctx.url, method: ctx.method.as_str(), now, window: 60, not_before: None },
+            &nip98::Expect { urls: &ctx.urls, method: ctx.method.as_str(), now, window: 60, not_before: None },
         )
         .map_err(|_| ApiError::Forbidden)?;
         if v.payload.as_deref() != Some(ctx.body_hash.as_str()) {

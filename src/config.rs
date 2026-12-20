@@ -24,8 +24,12 @@ pub struct Config {
     pub app: String,
     pub data: Option<PathBuf>,
     pub listen: SocketAddr,
-    /// The address people reach the server at; NIP-98 `u` tags must start with it.
+    /// The address people reach the server at, used to build links; NIP-98 `u` tags and cookie
+    /// writes' `Origin` may name it or any of `also_urls`.
     pub public_url: String,
+    /// Other addresses the same server answers at, e.g. a box's LAN, tunnel and Tor
+    /// addresses. Set by whoever runs the server, never by a request.
+    pub also_urls: Vec<String>,
     pub trusted_proxies: Vec<IpNet>,
     pub smtp: Option<SmtpConfig>,
     /// Hosts or CIDRs admin integrations may reach on local addresses.
@@ -47,6 +51,7 @@ impl Config {
             data: None,
             listen: "127.0.0.1:8080".parse().expect("static addr"),
             public_url: "http://127.0.0.1:8080".into(),
+            also_urls: vec![],
             trusted_proxies: vec![],
             smtp: None,
             outbound_allow: vec![],
@@ -73,6 +78,9 @@ impl Config {
         }
         if let Some(v) = get("PUBLIC_URL") {
             self.public_url = v;
+        }
+        if let Some(v) = get("ALSO_URLS") {
+            self.also_urls = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         }
         if let Some(v) = get("TRUSTED_PROXIES") {
             self.trusted_proxies = parse_nets(&v).map_err(|e| format!("{p}_TRUSTED_PROXIES: {e}"))?;
@@ -109,7 +117,33 @@ impl Config {
             }
         }
         self.public_url = self.public_url.trim_end_matches('/').to_string();
+        for u in &mut self.also_urls {
+            *u = u.trim_end_matches('/').to_string();
+            match url::Url::parse(u) {
+                Ok(x) if x.scheme() == "http" || x.scheme() == "https" => {}
+                _ => return Err(format!("{p}_ALSO_URLS: {u} is not an http(s) URL")),
+            }
+        }
+        let primary = self.public_url.clone();
+        self.also_urls.retain(|u| *u != primary);
+        self.also_urls.dedup();
         Ok(())
+    }
+
+    /// Every URL the server answers at: the public URL first, then `also_urls`.
+    pub fn urls(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.public_url.as_str()).chain(self.also_urls.iter().map(String::as_str))
+    }
+
+    /// `path` (with its query) at each of the server's URLs, the public one first.
+    pub fn urls_for(&self, path: &str) -> Vec<String> {
+        self.urls().map(|b| format!("{b}{path}")).collect()
+    }
+
+    /// Whether `origin` (an `Origin` header) is one of the server's own.
+    pub fn is_own_origin(&self, origin: &str) -> bool {
+        let o = origin.trim_end_matches('/');
+        self.urls().any(|u| crate::routes::origin_of(u) == o)
     }
 
     pub fn secure_cookies(&self) -> bool {
