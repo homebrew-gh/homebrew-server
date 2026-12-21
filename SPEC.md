@@ -228,7 +228,7 @@ lineage is clear:
 | 10 Limiter | every test in TS INVARIANTS rule 17, the drills included |
 | 11 Cookie writes | `TestInvAuthCookieWritesRequireOriginAndJSON`, `TestInvAuthLoginAndSignInRejectCrossSite`, `TestInvAuthLogoutAndExpiry` |
 | 12 Secrets | `TestInvP2SecCredentialsEncryptedAndBoundToRow`, `TestInvP2SecMissingServerKeyFailsClosedNotDown`, `TestInvP2SecRotationCrashRecovery`, `TestInvP2SecCLIRotateKey`, `TestInvP2SecExportNeverCarriesSecrets` |
-| 13 Jobs | `TestInvP2JobLeaseFencing`, `TestInvP2JobRequeueSweep` |
+| 13 Jobs | `TestInvP2JobLeaseFencing`, `TestInvP2JobRequeueSweep`, `TestInvJobFailedCommitLeavesNothing` (rule 5 too) |
 | 14 Outbound | `TestInvP2OutIPAllowedTable`, `TestInvP2OutNoEnvProxy`, `TestInvP2OutUserClientBlocksLoopback`, `TestInvP2OutAdminClientAllowlist`, `TestInvP2OutRedirects`, `TestInvP2OutChannelSchemes`, `TestInvP2OutChannelErrorsDontEcho` |
 | 15 Email | `TestInvP2MailResetAlwaysSame202AndCapsSends`, `TestInvP2MailResetConfirmRevokesEverything` |
 | 16 Migrations | a crash between applying and recording each migration, then a clean start |

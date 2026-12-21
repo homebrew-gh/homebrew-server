@@ -210,3 +210,43 @@ async fn TestInvJobWritesSayWhichJob() {
     ts.run_jobs().await;
     assert_eq!((get().await["body"].clone(), last_error().as_deref()), (json!("mine"), Some("not found")));
 }
+
+/// Rule 5 for jobs: when a job's part of `commit` fails after writing something, none of it stays,
+/// and the job is retried or failed as its error says. The next try writes it all, once.
+#[tokio::test]
+async fn TestInvJobFailedCommitLeavesNothing() {
+    for transient in [true, false] {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut app = notes::app();
+        let r2 = runs.clone();
+        app.jobs.push((
+            "half",
+            handler(move |ctx| {
+                let first = r2.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    commit(&ctx, move |tx| {
+                        tx.execute("INSERT INTO server_meta (key, value) VALUES ('half_written', 'yes')", []).map_err(|e| JobError::Permanent(e.to_string()))?;
+                        match (first, transient) {
+                            (false, _) => Ok(()),
+                            (true, true) => Err(JobError::Transient("broke half way".into())),
+                            (true, false) => Err(JobError::Permanent("broke half way".into())),
+                        }
+                    })
+                    .await
+                }
+            }),
+        ));
+        let ts = TestServer::new(app);
+        ts.enqueue("half", json!({}));
+        ts.run_jobs().await;
+        assert_eq!(meta(&ts, "half_written"), None, "a job that failed part way kept what it had written");
+        let (status, attempts, leased_by, _) = job(&ts, "half");
+        assert_eq!((status.as_str(), attempts, leased_by), (if transient { "queued" } else { "failed" }, 1, None));
+        let error: String = ts.sql(|c| c.query_row("SELECT last_error FROM jobs WHERE kind = 'half'", [], |r| r.get(0)).unwrap());
+        assert_eq!(error, "broke half way", "the job's own error is kept");
+        ts.advance(3600);
+        ts.run_jobs().await;
+        assert_eq!(meta(&ts, "half_written").is_some(), transient);
+        assert_eq!(runs.load(Ordering::SeqCst), 1 + transient as usize);
+    }
+}
