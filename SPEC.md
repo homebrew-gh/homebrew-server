@@ -323,6 +323,36 @@ CypherLog is the first app on the crate. What it needed, none of it naming the a
   document with each operation's credential in `x-access`, and `openapi_drift(doc, routes)` lists
   every (method, path, credential) that differs. Summaries are free text and not compared.
 
+### Added for FiatLife (M1, 21 Dec 2026)
+
+Accepted by Sam on 21 Dec 2026 as FiatLife's PROPOSALS F1–F4 and F12. None of it names the app.
+
+- **`Kind::Timestamp`** (F4). ISO 8601 UTC with `Z` and at most three decimals; anything else is a
+  `400`. Stored and answered with exactly three decimals, because mixed precision doesn't sort as
+  text.
+- **`job:<kind>` provenance** (F2). `jobs::caller(tx, ctx, user_id)` gives a job a caller that reaches
+  what that person could change and signs `job:<kind>`. Its edits take an `expected_version` like
+  anyone's. `importer:<name>` is signed the same way. Neither kind can come from a token.
+- **Import writer** (F1). `records::import_rows` writes a run of rows in the caller's transaction:
+  ids chosen by the importer (UUIDv7), references and links between rows in any order (cycles
+  included), the source's `created_utc` and `updated_utc`, version 1, one change number per row
+  (plus one per link, as on create). A repeated `external_id` answers `Existing` unchanged, and
+  references to it in the run lead to the existing row. It takes a person, never a token. A hook's
+  `validate` and `derive` run before the other rows may exist; `write_extras` and `after_write` run
+  after all of them do. Foreign keys are deferred to the commit.
+- **Per-person secrets** (F3). `secrets::store_user_credential` and `open_user_credential`: sealed to
+  the row, person, household and kind; a former member's doesn't open; `/admin/credentials` never
+  shows them. The app provides the person's routes.
+- **Masked references** (F12). `Field::masked()` lets a reference name a record its writer can see
+  but others may not, which the audience rule otherwise refuses. Someone who can't see the target
+  gets `{"private": true}` in place of the id, everywhere the record is shown (JSON, feed, cards,
+  search text, exports, MCP); a filter naming the target matches nothing; they can't set, replace or
+  clear it, and sending the mask back leaves it alone. The target may change visibility freely, and
+  each record naming it then takes a change number without a new version. This is a narrow exception
+  to B §16 rule 1: it shows that a hidden record exists, and nothing else. Off unless a field asks.
+  App hooks that receive a `Record` outside `card`, `search_text` and `read_extras` get the real id.
+- **The notes example** gained `notes_0002` (`remind_utc`, `source_note_id`) to test these.
+
 ### Test names
 
 The ported tests are named `ts_<TimeStamp name>` as §6 says. The rule 16 test is

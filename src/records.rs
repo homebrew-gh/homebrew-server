@@ -7,7 +7,8 @@
 //! import IDs, unknown fields, visibility, children that follow their parent, and the audience
 //! rule for references.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -86,6 +87,9 @@ pub enum Kind {
     Bool,
     /// `YYYY-MM-DD`.
     Date,
+    /// An instant: ISO 8601 UTC with `Z`, to the millisecond at most. Stored and answered with
+    /// exactly three decimals, so the text sorts as time.
+    Timestamp,
     /// A plain decimal: `^-?[0-9]{1,15}(\.[0-9]{1,8})?$`.
     Money,
     /// ISO 4217, `BTC` or `SAT`.
@@ -109,11 +113,14 @@ pub struct Field {
     pub default: Option<Value>,
     /// Set by the server (`derive`); clients can't send it.
     pub derived: bool,
+    /// A reference that may name a record not everyone who sees this one can see. They get
+    /// `{"private": true}` in place of the id (see [`Field::masked`]).
+    pub masked: bool,
 }
 
 impl Field {
     pub const fn new(name: &'static str, kind: Kind) -> Self {
-        Field { name, column: name, kind, required: false, default: None, derived: false }
+        Field { name, column: name, kind, required: false, default: None, derived: false, masked: false }
     }
     pub fn required(mut self) -> Self {
         self.required = true;
@@ -129,6 +136,13 @@ impl Field {
     }
     pub fn derived(mut self) -> Self {
         self.derived = true;
+        self
+    }
+    /// Let this reference name a record the writer can see but others may not. Only for
+    /// [`Kind::Ref`] fields that aren't the parent. A caller who can't see the target gets
+    /// `{"private": true}` and can't set, replace or clear it.
+    pub fn masked(mut self) -> Self {
+        self.masked = true;
         self
     }
     /// A list stored as `<name>_json`.
@@ -410,6 +424,7 @@ fn check_value(f: &Field, v: &Value) -> ApiResult<Option<SqlValue>> {
             }
             SqlValue::Text(s.to_string())
         }
+        Kind::Timestamp => SqlValue::Text(v.as_str().and_then(crate::clock::normalize_utc).ok_or_else(bad)?),
         Kind::Money => {
             let s = match v {
                 Value::String(s) => s.clone(),
@@ -464,6 +479,15 @@ fn check_value(f: &Field, v: &Value) -> ApiResult<Option<SqlValue>> {
         }
     };
     Ok(Some(out))
+}
+
+/// A checked value as it is kept: ids in lower case, timestamps in their one form.
+fn canonical(f: &Field, v: Value) -> Value {
+    match (f.kind, &v) {
+        (Kind::Ref(_), Value::String(id)) => json!(id.to_ascii_lowercase()),
+        (Kind::Timestamp, Value::String(t)) => crate::clock::normalize_utc(t).map(Value::String).unwrap_or(v),
+        _ => v,
+    }
 }
 
 fn sql_to_json(f: &Field, v: SqlValue) -> Value {
@@ -593,10 +617,60 @@ pub fn resolve_ref<'a>(
     Ok(Some((rt, rec)))
 }
 
+// ---- Masked references ----
+
+/// What a masked reference shows someone who can't see its target.
+fn mask() -> Value {
+    json!({"private": true})
+}
+
+/// Whether the masked field `f` of `rec` names a record this caller can't see. A soft-deleted target
+/// counts as it did before, so deleting it tells nobody anything.
+fn is_masked(tx: &Transaction<'_>, s: &State, caller: &Caller, f: &Field, rec: &Record) -> rusqlite::Result<bool> {
+    let (true, Kind::Ref(t), Some(id)) = (f.masked, f.kind, rec.str(f.name)) else { return Ok(false) };
+    target_hidden(tx, s, caller, t, id)
+}
+
+fn target_hidden(tx: &Transaction<'_>, s: &State, caller: &Caller, rtype: &str, id: &str) -> rusqlite::Result<bool> {
+    let Some(trt) = s.app.record(rtype) else { return Ok(true) };
+    match load(tx, trt, id)? {
+        Some(t) => Ok(!can_see_ignoring_delete(tx, caller, &t)?),
+        None => Ok(true),
+    }
+}
+
+/// `rec` with every masked reference this caller can't follow replaced by the mask: what goes to
+/// JSON, cards and search.
+pub fn as_seen_by<'r>(tx: &Transaction<'_>, s: &State, caller: &Caller, rt: &RecordType, rec: &'r Record) -> rusqlite::Result<Cow<'r, Record>> {
+    let mut out = Cow::Borrowed(rec);
+    for f in &rt.fields {
+        if is_masked(tx, s, caller, f, rec)? {
+            out.to_mut().fields.insert(f.name.into(), mask());
+        }
+    }
+    Ok(out)
+}
+
+/// Records naming `rec` through a masked field read differently once its visibility changes, so each
+/// takes a change number. They weren't edited: their versions stay.
+fn touch_masked_referrers(tx: &Transaction<'_>, s: &State, rt: &RecordType, rec: &Record) -> rusqlite::Result<()> {
+    for other in &s.app.records {
+        for f in other.fields.iter().filter(|f| f.masked && matches!(f.kind, Kind::Ref(t) if t == rt.name)) {
+            let mut st = tx.prepare(&format!("SELECT id FROM {} WHERE {} = ?1 AND deleted_utc IS NULL", other.table, f.column))?;
+            let ids = st.query_map([&rec.id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+            for id in ids {
+                touch(tx, other, &id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---- JSON out ----
 
 /// A record as the API shows it (B §6).
 pub fn to_json(tx: &Transaction<'_>, s: &State, caller: &Caller, rt: &RecordType, rec: &Record, slug: &str) -> rusqlite::Result<Value> {
+    let rec = &*as_seen_by(tx, s, caller, rt, rec)?;
     let mut m = Map::new();
     // Unknown fields first, so known fields always win on a clash.
     for (k, v) in &rec.extensions {
@@ -681,7 +755,13 @@ fn check_refs(
         let Some(Value::String(id)) = values.get(f.name) else { continue };
         let trt = s.app.record(target_type).ok_or_else(unknown_ref)?;
         let target = load(tx, trt, id)?.ok_or_else(unknown_ref)?;
-        if !can_see(tx, caller, &target)? || !audience_ok(visibility, owner, household_id, &target) {
+        // A masked field needs only a target its writer can see: the others get the mask.
+        let ok = if f.masked {
+            target.household_id == household_id && target.deleted_utc.is_none()
+        } else {
+            audience_ok(visibility, owner, household_id, &target)
+        };
+        if !ok || !can_see(tx, caller, &target)? {
             return Err(unknown_ref());
         }
     }
@@ -751,21 +831,88 @@ pub enum Created {
     Existing(Record),
 }
 
-/// Create a record from a JSON body (the route and draft Approve both call this).
-pub fn create(
+fn by_external_id(tx: &Transaction<'_>, rt: &RecordType, household_id: &str, creator: &str, e: &str) -> rusqlite::Result<Option<Record>> {
+    let sql = format!(
+        "SELECT {} FROM {} WHERE household_id = ?1 AND creator_user_id = ?2 AND external_id = ?3 AND deleted_utc IS NULL",
+        rt.select_cols(),
+        rt.table
+    );
+    tx.query_row(&sql, params![household_id, creator, e], |r| row_to_record(rt, r)).optional()
+}
+
+/// A new record's values: defaults, then what was sent, each checked and in its stored form.
+fn new_values(rt: &RecordType, known: &Map<String, Value>) -> ApiResult<Map<String, Value>> {
+    let mut values = Map::new();
+    for f in &rt.fields {
+        if f.derived {
+            if known.contains_key(f.name) {
+                return Err(ApiError::Validation(format!("{} can't be changed", f.name)));
+            }
+            continue;
+        }
+        let v = known.get(f.name).or(f.default.as_ref());
+        check_value(f, v.unwrap_or(&Value::Null))?;
+        if let Some(v) = v {
+            values.insert(f.name.into(), canonical(f, v.clone()));
+        }
+    }
+    Ok(values)
+}
+
+/// The columns of a new row that aren't the app's fields.
+struct NewRow {
+    id: String,
+    owner: String,
+    visibility: String,
+    created_utc: String,
+    updated_utc: String,
+    external_id: Option<String>,
+    unknown: Map<String, Value>,
+}
+
+/// Insert one checked row at version 1, taking one change number.
+fn insert(tx: &Transaction<'_>, caller: &Caller, h: &Household, rt: &RecordType, new: NewRow, values: &Map<String, Value>) -> ApiResult<Record> {
+    let seq = next_change_seq(tx)?;
+    let prov = caller.provenance();
+    let mut cols: Vec<String> = COMMON_COLUMNS.iter().map(|c| c.to_string()).collect();
+    let mut vals: Vec<SqlValue> = vec![
+        SqlValue::Text(new.id.clone()),
+        SqlValue::Text(h.id.clone()),
+        SqlValue::Text(new.owner),
+        SqlValue::Text(new.visibility),
+        SqlValue::Integer(1),
+        SqlValue::Integer(seq),
+        SqlValue::Text(new.created_utc),
+        SqlValue::Text(new.updated_utc),
+        SqlValue::Null,
+        SqlValue::Text(prov.clone()),
+        SqlValue::Text(prov),
+        new.external_id.map(SqlValue::Text).unwrap_or(SqlValue::Null),
+        SqlValue::Text(Value::Object(new.unknown).to_string()),
+    ];
+    for f in &rt.fields {
+        cols.push(f.column.to_string());
+        let v = values.get(f.name).unwrap_or(&Value::Null);
+        vals.push(if f.derived { json_to_sql(f, v) } else { check_value(f, v)?.unwrap_or(SqlValue::Null) });
+    }
+    cols.push("creator_user_id".into());
+    vals.push(SqlValue::Text(caller.user_id.clone()));
+    let ph = (1..=cols.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
+    tx.execute(&format!("INSERT INTO {} ({}) VALUES ({ph})", rt.table, cols.join(", ")), params_from_iter(vals))
+        .map_err(constraint_conflict)?;
+    load(tx, rt, &new.id)?.ok_or_else(|| ApiError::internal("record vanished"))
+}
+
+/// A new record's owner and visibility: a child takes its parent's; otherwise the caller owns it.
+fn owner_and_visibility(
     tx: &Transaction<'_>,
     s: &State,
     caller: &Caller,
     h: &Household,
     rt: &RecordType,
-    body: Map<String, Value>,
-) -> ApiResult<Created> {
-    if !h.role.writes() {
-        return Err(ApiError::Forbidden);
-    }
-    let (known, control, extras, unknown) = split_body(rt, body);
-    let now = s.now();
-    // Parent: the child takes the parent's owner and visibility.
+    known: &Map<String, Value>,
+    control: &Map<String, Value>,
+) -> ApiResult<(String, String)> {
     let (owner, visibility) = if let Some(p) = &rt.parent {
         let pid = known.get(p.field).and_then(Value::as_str).ok_or_else(|| ApiError::Validation(p.field.into()))?;
         let prt = s.app.record(p.rtype).ok_or_else(unknown_ref)?;
@@ -791,6 +938,24 @@ pub fn create(
     if !caller.allows_visibility(&visibility) {
         return Err(ApiError::Validation("visibility".into()));
     }
+    Ok((owner, visibility))
+}
+
+/// Create a record from a JSON body (the route and draft Approve both call this).
+pub fn create(
+    tx: &Transaction<'_>,
+    s: &State,
+    caller: &Caller,
+    h: &Household,
+    rt: &RecordType,
+    body: Map<String, Value>,
+) -> ApiResult<Created> {
+    if !h.role.writes() {
+        return Err(ApiError::Forbidden);
+    }
+    let (known, control, extras, unknown) = split_body(rt, body);
+    let now = s.now();
+    let (owner, visibility) = owner_and_visibility(tx, s, caller, h, rt, &known, &control)?;
     let external_id = match control.get("external_id") {
         None | Some(Value::Null) => None,
         Some(Value::String(e)) if valid_external_id(e) => Some(e.clone()),
@@ -801,48 +966,11 @@ pub fn create(
     // a child takes its parent's owner, and keying by owner would let another member's hidden
     // record answer for it (rule 3).
     if let Some(e) = &external_id {
-        let sql = format!(
-            "SELECT {} FROM {} WHERE household_id = ?1 AND creator_user_id = ?2 AND external_id = ?3 AND deleted_utc IS NULL",
-            rt.select_cols(),
-            rt.table
-        );
-        let existing = tx.query_row(&sql, params![h.id, caller.user_id, e], |r| row_to_record(rt, r)).optional()?;
-        if let Some(rec) = existing {
+        if let Some(rec) = by_external_id(tx, rt, &h.id, &caller.user_id, e)? {
             return if can_see(tx, caller, &rec)? { Ok(Created::Existing(rec)) } else { Err(ApiError::Conflict) };
         }
     }
-    // Values: defaults, then what was sent.
-    let mut values = Map::new();
-    for f in &rt.fields {
-        if f.derived {
-            if known.contains_key(f.name) {
-                return Err(ApiError::Validation(format!("{} can't be changed", f.name)));
-            }
-            continue;
-        }
-        match known.get(f.name) {
-            Some(v) => {
-                values.insert(f.name.into(), v.clone());
-            }
-            None => {
-                if let Some(d) = &f.default {
-                    values.insert(f.name.into(), d.clone());
-                }
-            }
-        }
-    }
-    for f in &rt.fields {
-        if f.derived {
-            continue;
-        }
-        let v = values.get(f.name).cloned().unwrap_or(Value::Null);
-        check_value(f, &v)?;
-        if matches!(f.kind, Kind::Ref(_)) {
-            if let Some(Value::String(id)) = values.get(f.name) {
-                values.insert(f.name.into(), json!(id.to_ascii_lowercase()));
-            }
-        }
-    }
+    let mut values = new_values(rt, &known)?;
     let links = match control.get("links") {
         None | Some(Value::Null) => vec![],
         Some(v) => parse_links(v)?,
@@ -851,43 +979,138 @@ pub fn create(
     check_refs(tx, s, caller, rt, &values, &visibility, &owner, &h.id)?;
     let wctx = WriteCtx { state: s, caller, household: h, today: s.today(), before: None };
     rt.hooks.derive(tx, &wctx, &mut values)?;
-    let id = crate::util::new_id();
-    let seq = next_change_seq(tx)?;
-    let prov = caller.provenance();
-    let ext = Value::Object(unknown).to_string();
-    let mut cols: Vec<String> = COMMON_COLUMNS.iter().map(|c| c.to_string()).collect();
-    let mut vals: Vec<SqlValue> = vec![
-        SqlValue::Text(id.clone()),
-        SqlValue::Text(h.id.clone()),
-        SqlValue::Text(owner.clone()),
-        SqlValue::Text(visibility.clone()),
-        SqlValue::Integer(1),
-        SqlValue::Integer(seq),
-        SqlValue::Text(now.clone()),
-        SqlValue::Text(now.clone()),
-        SqlValue::Null,
-        SqlValue::Text(prov.clone()),
-        SqlValue::Text(prov),
-        external_id.clone().map(SqlValue::Text).unwrap_or(SqlValue::Null),
-        SqlValue::Text(ext),
-    ];
-    for f in &rt.fields {
-        cols.push(f.column.to_string());
-        let v = values.get(f.name).cloned().unwrap_or(Value::Null);
-        vals.push(if f.derived { json_to_sql(f, &v) } else { check_value(f, &v)?.unwrap_or(SqlValue::Null) });
-    }
-    cols.push("creator_user_id".into());
-    vals.push(SqlValue::Text(caller.user_id.clone()));
-    let ph = (1..=cols.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
-    tx.execute(&format!("INSERT INTO {} ({}) VALUES ({ph})", rt.table, cols.join(", ")), params_from_iter(vals))
-        .map_err(constraint_conflict)?;
-    let rec = load(tx, rt, &id)?.ok_or_else(|| ApiError::internal("record vanished"))?;
+    let new = NewRow { id: crate::util::new_id(), owner, visibility, created_utc: now.clone(), updated_utc: now, external_id, unknown };
+    let rec = insert(tx, caller, h, rt, new, &values)?;
     for (r, rel) in &links {
         crate::interop::add_link_tx(tx, s, caller, rt, &rec, r, rel)?;
     }
     rt.hooks.write_extras(tx, &wctx, &rec, &extras, true)?;
     rt.hooks.after_write(tx, &wctx, &rec)?;
     Ok(Created::New(rec))
+}
+
+/// One row of an import (B §15).
+pub struct ImportRow {
+    /// The record type's name.
+    pub rtype: String,
+    /// Chosen by the importer (UUIDv7), so rows of one run can name each other.
+    pub id: String,
+    pub external_id: String,
+    pub created_utc: String,
+    pub updated_utc: String,
+    /// The record as a create body: fields, `visibility`, `links`; unknown keys are kept.
+    pub body: Map<String, Value>,
+}
+
+/// How many parents a type has above it, so an import writes parents before their children.
+fn depth(s: &State, rt: &RecordType) -> usize {
+    let mut n = 0;
+    let mut p = rt.parent.as_ref();
+    while let Some(up) = p.filter(|_| n < 16) {
+        n += 1;
+        p = s.app.record(up.rtype).and_then(|r| r.parent.as_ref());
+    }
+    n
+}
+
+/// Write an importer's rows (B §4, §15): every check a create makes, but signed `importer:<name>`,
+/// with the source's times, and with references between rows of the same run in any order, cycles
+/// included. One answer per row, in the order given. A row whose `external_id` this person already
+/// imported answers `Existing`, unchanged, and references to it in this run name the existing row.
+///
+/// All or nothing: the caller must return the error from its transaction. `person` must be a person,
+/// never a token; the rows are theirs.
+pub fn import_rows(tx: &Transaction<'_>, s: &State, importer: &'static str, person: &Caller, slug: &str, rows: Vec<ImportRow>) -> ApiResult<Vec<Created>> {
+    if !person.is_person() {
+        return Err(ApiError::Forbidden);
+    }
+    let name_ok = (1..=40).contains(&importer.len()) && importer.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+    if !name_ok {
+        return Err(ApiError::Validation("importer".into()));
+    }
+    let h = household_tx(tx, person, slug)?;
+    if !h.role.writes() {
+        return Err(ApiError::Forbidden);
+    }
+    let caller = Caller { kind: crate::auth::CallerKind::Importer(importer), ..person.clone() };
+    // Rows of this run may name each other before they exist; the commit still checks them all.
+    tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+
+    // First pass: identities. `ids` leads from the id a row was given to the one it has here.
+    let mut ids: HashMap<String, String> = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut out: Vec<Option<Created>> = vec![];
+    let mut todo = vec![];
+    for (i, mut row) in rows.into_iter().enumerate() {
+        let rt = s.app.record(&row.rtype).ok_or(ApiError::Validation("record_type".into()))?;
+        row.id = match uuid::Uuid::parse_str(&row.id) {
+            Ok(u) if u.get_version_num() == 7 => u.to_string(),
+            _ => return Err(ApiError::Validation("id".into())),
+        };
+        if !valid_external_id(&row.external_id) || !seen.insert((rt.name, row.external_id.clone())) {
+            return Err(ApiError::Validation("external_id".into()));
+        }
+        let existing = by_external_id(tx, rt, &h.id, &caller.user_id, &row.external_id)?;
+        let here = existing.as_ref().map(|r| r.id.clone()).unwrap_or_else(|| row.id.clone());
+        if ids.insert(row.id.clone(), here).is_some() {
+            return Err(ApiError::Validation("id".into()));
+        }
+        if existing.is_none() {
+            todo.push((i, rt, row));
+        }
+        out.push(existing.map(Created::Existing));
+    }
+
+    // Second pass: write the new rows, parents first.
+    todo.sort_by_key(|(_, rt, _)| depth(s, rt));
+    let today = s.today();
+    let wctx = WriteCtx { state: s, caller: &caller, household: &h, today, before: None };
+    let mut written = vec![];
+    for (i, rt, row) in todo {
+        let utc = |v: &str, f: &str| crate::clock::normalize_utc(v).ok_or_else(|| ApiError::Validation(f.into()));
+        let (created_utc, updated_utc) = (utc(&row.created_utc, "created_utc")?, utc(&row.updated_utc, "updated_utc")?);
+        let (mut known, control, extras, unknown) = split_body(rt, row.body);
+        if control.contains_key("external_id") {
+            return Err(ApiError::Validation("external_id".into()));
+        }
+        for f in rt.fields.iter().filter(|f| matches!(f.kind, Kind::Ref(_))) {
+            let here = known.get(f.name).and_then(Value::as_str).and_then(|id| ids.get(&id.to_ascii_lowercase()));
+            if let Some(id) = here {
+                known.insert(f.name.into(), json!(id));
+            }
+        }
+        let (owner, visibility) = owner_and_visibility(tx, s, &caller, &h, rt, &known, &control)?;
+        let mut values = new_values(rt, &known)?;
+        let mut links = match control.get("links") {
+            None | Some(Value::Null) => vec![],
+            Some(v) => parse_links(v)?,
+        };
+        for (r, _) in &mut links {
+            let here = parse_ref(r).filter(|(a, _, _)| *a == s.app.name).and_then(|(_, t, id)| Some(s.ref_of(t, ids.get(id)?)));
+            if let Some(n) = here {
+                *r = n;
+            }
+        }
+        rt.hooks.validate(&values)?;
+        rt.hooks.derive(tx, &wctx, &mut values)?;
+        let new = NewRow { id: row.id, owner, visibility, created_utc, updated_utc, external_id: Some(row.external_id), unknown };
+        let rec = insert(tx, &caller, &h, rt, new, &values)?;
+        written.push((i, rt, rec, values, links, extras));
+    }
+
+    // Third pass: everything exists, so what the rows name can be checked, and hooks can look around.
+    for (_, rt, rec, values, links, extras) in &written {
+        check_refs(tx, s, &caller, rt, values, &rec.visibility, &rec.owner_user_id, &h.id)?;
+        for (r, rel) in links {
+            crate::interop::add_link_tx(tx, s, &caller, rt, rec, r, rel)?;
+        }
+        rt.hooks.write_extras(tx, &wctx, rec, extras, true)?;
+        rt.hooks.after_write(tx, &wctx, rec)?;
+    }
+    for (i, rt, rec, ..) in written {
+        out[i] = Some(Created::New(load(tx, rt, &rec.id)?.ok_or_else(|| ApiError::internal("record vanished"))?));
+    }
+    Ok(out.into_iter().flatten().collect())
 }
 
 fn json_to_sql(f: &Field, v: &Value) -> SqlValue {
@@ -945,7 +1168,7 @@ fn referenced_by_household(tx: &Transaction<'_>, s: &State, rt: &RecordType, rec
     for other in &s.app.records {
         for f in &other.fields {
             if let Kind::Ref(t) = f.kind {
-                if t != rt.name || other.parent.as_ref().map(|p| p.field) == Some(f.name) {
+                if t != rt.name || f.masked || other.parent.as_ref().map(|p| p.field) == Some(f.name) {
                     continue;
                 }
                 let hit: Option<i64> = tx
@@ -984,7 +1207,7 @@ fn referenced_by_household(tx: &Transaction<'_>, s: &State, rt: &RecordType, rec
 fn refs_allow_widening(tx: &Transaction<'_>, s: &State, rt: &RecordType, rec: &Record) -> ApiResult<()> {
     for f in &rt.fields {
         let Kind::Ref(t) = f.kind else { continue };
-        if rt.parent.as_ref().map(|p| p.field) == Some(f.name) {
+        if f.masked || rt.parent.as_ref().map(|p| p.field) == Some(f.name) {
             continue;
         }
         if let Some(Value::String(id)) = rec.fields.get(f.name) {
@@ -1040,6 +1263,7 @@ fn set_visibility(tx: &Transaction<'_>, s: &State, rt: &RecordType, rec: &Record
     if narrowing {
         record_removal(tx, s, rt, rec, "narrowed")?;
     }
+    touch_masked_referrers(tx, s, rt, rec)?;
     for crt in children(s, rt) {
         for cid in child_ids(tx, crt, &rec.id, "")? {
             if let Some(c) = load(tx, crt, &cid)? {
@@ -1082,7 +1306,16 @@ pub fn edit(
             }
         }
     }
-    let (known, control, extras, unknown) = split_body(rt, body);
+    let (mut known, control, extras, unknown) = split_body(rt, body);
+    // A masked reference the caller can't follow stays as it is: sent back as the mask it is left
+    // alone, and anything else is refused.
+    for f in rt.fields.iter().filter(|f| f.masked && rec.str(f.name).is_some()) {
+        if known.get(f.name) == Some(&mask()) {
+            known.remove(f.name);
+        } else if known.contains_key(f.name) && is_masked(tx, s, caller, f, rec)? {
+            return Err(ApiError::Validation(f.name.into()));
+        }
+    }
     if control.contains_key("external_id") {
         return Err(ApiError::Validation("external_id can't be changed".into()));
     }
@@ -1116,11 +1349,7 @@ pub fn edit(
             return Err(ApiError::Validation(format!("{k} can't be changed")));
         }
         check_value(f, v)?;
-        let v = match (f.kind, v) {
-            (Kind::Ref(_), Value::String(id)) => json!(id.to_ascii_lowercase()),
-            _ => v.clone(),
-        };
-        values.insert(k.clone(), v);
+        values.insert(k.clone(), canonical(f, v.clone()));
     }
     let links = match control.get("links") {
         None => None,
@@ -1411,6 +1640,12 @@ async fn list_route(AxState(s): AxState<State>, Extension(ctx): Extension<Ctx>, 
                     };
                     wh.push(format!("r.{} = ?", field.column));
                     p.push(sv);
+                    // Asking which records name a hidden one matches nothing, as for one that isn't there.
+                    if let (true, Kind::Ref(t)) = (field.masked, field.kind) {
+                        if target_hidden(tx, &st, &caller, t, &val.to_ascii_lowercase())? {
+                            wh.push("0".into());
+                        }
+                    }
                 }
             }
             for (k, v) in q.iter() {
@@ -1649,9 +1884,9 @@ async fn search_route(AxState(s): AxState<State>, Extension(ctx): Extension<Ctx>
                 let recs = stmt.query_map(params_from_iter(p), |r| row_to_record(rt, r))?;
                 for rec in recs {
                     let rec = rec?;
-                    let hay = rt.hooks.search_text(rt, &rec).to_lowercase();
+                    let hay = rt.hooks.search_text(rt, &*as_seen_by(tx, &st, &caller, rt, &rec)?).to_lowercase();
                     if words.iter().all(|w| hay.contains(w)) {
-                        out.push((rec.updated_utc.clone(), crate::interop::card_json(tx, &st, &caller, rt, &rec, &h.slug)));
+                        out.push((rec.updated_utc.clone(), crate::interop::card_json(tx, &st, &caller, rt, &rec, &h.slug)?));
                         if out.len() >= 1000 {
                             break;
                         }
@@ -1684,6 +1919,11 @@ pub fn check_tables(tx: &Transaction<'_>, records: &[RecordType]) -> Result<(), 
         for c in COMMON_COLUMNS.iter().copied().chain(rt.fields.iter().map(|f| f.column)) {
             if !cols.contains(c) {
                 return Err(format!("table {} has no column {c}", rt.table));
+            }
+        }
+        if let Some(f) = rt.fields.iter().find(|f| f.masked) {
+            if !matches!(f.kind, Kind::Ref(_)) || rt.parent.as_ref().map(|p| p.field) == Some(f.name) {
+                return Err(format!("{}: {} can't be masked", rt.name, f.name));
             }
         }
         if let Some(p) = &rt.parent {

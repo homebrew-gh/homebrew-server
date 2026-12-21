@@ -15,7 +15,7 @@ use hkdf::Hkdf;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::Sha256;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::db::DbError;
 use crate::error::{ApiError, ApiResult};
@@ -317,20 +317,25 @@ fn kind_ok(k: &str) -> bool {
     !k.is_empty() && k.len() <= 40 && k.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-async fn create_route(AxState(s): AxState<State>, Extension(_ctx): Extension<Ctx>, body: Bytes) -> ApiResult<Response> {
-    let b = json_object(&body)?;
-    let kind = b.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
-    let label = b.get("label").and_then(Value::as_str).unwrap_or("").trim().to_string();
-    let secret = b.get("secret").and_then(Value::as_str).unwrap_or("").to_string();
-    if !kind_ok(&kind) {
+fn check_new(kind: &str, label: &str, secret: &str) -> ApiResult<()> {
+    if !kind_ok(kind) {
         return Err(ApiError::Validation("kind".into()));
     }
-    if label.is_empty() || label.chars().count() > 100 || crate::util::has_controls(&label, false) {
+    if label.is_empty() || label.chars().count() > 100 || crate::util::has_controls(label, false) {
         return Err(ApiError::Validation("label".into()));
     }
     if secret.is_empty() || secret.len() > 8192 {
         return Err(ApiError::Validation("secret".into()));
     }
+    Ok(())
+}
+
+async fn create_route(AxState(s): AxState<State>, Extension(_ctx): Extension<Ctx>, body: Bytes) -> ApiResult<Response> {
+    let b = json_object(&body)?;
+    let kind = b.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
+    let label = b.get("label").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let secret = b.get("secret").and_then(Value::as_str).unwrap_or("").to_string();
+    check_new(&kind, &label, &secret)?;
     let id = crate::util::new_id();
     let blob = s.secrets.seal_credential(&id, None, None, &kind, &secret).map_err(ApiError::internal)?;
     let now = s.now();
@@ -382,6 +387,60 @@ async fn delete_route(AxState(s): AxState<State>, AxPath(id): AxPath<String>) ->
         return Err(ApiError::NotFound);
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Store a person's own secret in one of their households (B §9), returning its row id. It is sealed
+/// to the row, the person, the household and the kind. `/admin/credentials` never shows it; the app
+/// that stores it gives the person the routes to manage it.
+pub fn store_user_credential(
+    tx: &rusqlite::Transaction<'_>,
+    s: &State,
+    user_id: &str,
+    household_id: &str,
+    kind: &str,
+    label: &str,
+    secret: &str,
+) -> ApiResult<String> {
+    let label = label.trim();
+    check_new(kind, label, secret)?;
+    let member: Option<i64> = tx
+        .query_row("SELECT 1 FROM household_members WHERE household_id = ?1 AND user_id = ?2", [household_id, user_id], |r| r.get(0))
+        .optional()?;
+    if member.is_none() {
+        return Err(ApiError::NotFound);
+    }
+    let id = crate::util::new_id();
+    let blob = s.secrets.seal_credential(&id, Some(user_id), Some(household_id), kind, secret).map_err(ApiError::internal)?;
+    tx.execute(
+        "INSERT INTO credentials (id, owner_user_id, household_id, kind, label, secret_encrypted, created_utc) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![id, user_id, household_id, kind, label, blob, s.now()],
+    )?;
+    Ok(id)
+}
+
+/// Open a person's own secret for use, recording when. `None` alike for a missing row, one that
+/// isn't this person's, household's and kind's, a person no longer in the household, and one that
+/// needs re-entry.
+pub fn open_user_credential(
+    tx: &rusqlite::Transaction<'_>,
+    s: &State,
+    id: &str,
+    user_id: &str,
+    household_id: &str,
+    kind: &str,
+) -> ApiResult<Option<Zeroizing<String>>> {
+    let blob: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT c.secret_encrypted FROM credentials c
+             JOIN household_members m ON m.household_id = c.household_id AND m.user_id = c.owner_user_id
+             WHERE c.id = ?1 AND c.owner_user_id = ?2 AND c.household_id = ?3 AND c.kind = ?4",
+            params![id, user_id, household_id, kind],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(secret) = blob.and_then(|b| s.secrets.open_credential(id, Some(user_id), Some(household_id), kind, &b)) else { return Ok(None) };
+    tx.execute("UPDATE credentials SET last_used_utc = ?2 WHERE id = ?1", params![id, s.now()])?;
+    Ok(Some(Zeroizing::new(secret)))
 }
 
 /// A server-wide credential's secret by kind (for app integrations).

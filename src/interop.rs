@@ -163,13 +163,14 @@ pub fn visible_links(tx: &Transaction<'_>, s: &State, caller: &Caller, rtype: &s
 }
 
 /// A card (TS §12.4): `{ref, household, type, title, summary, icon, date, figures, url, updated_utc}`.
-pub fn card_json(tx: &Transaction<'_>, s: &State, caller: &Caller, rt: &RecordType, rec: &Record, slug: &str) -> Value {
+pub fn card_json(tx: &Transaction<'_>, s: &State, caller: &Caller, rt: &RecordType, rec: &Record, slug: &str) -> rusqlite::Result<Value> {
+    let rec = &*records::as_seen_by(tx, s, caller, rt, rec)?;
     let parts = rt.hooks.card(tx, s, caller, rt, rec);
     let path = match &s.app.card_url {
         Some(f) => f(slug, rt, rec),
         None => format!("/{slug}/{}/{}", rt.plural, rec.id),
     };
-    json!({
+    Ok(json!({
         "ref": s.ref_of(rt.name, &rec.id),
         "household": slug,
         "type": rt.name,
@@ -180,14 +181,14 @@ pub fn card_json(tx: &Transaction<'_>, s: &State, caller: &Caller, rt: &RecordTy
         "figures": parts.figures.iter().map(|(l, v)| json!({"label": l, "value": v})).collect::<Vec<_>>(),
         "url": format!("{}{}", s.cfg.public_url, path),
         "updated_utc": rec.updated_utc,
-    })
+    }))
 }
 
 pub fn card_for_ref(tx: &Transaction<'_>, s: &State, caller: &Caller, r: &str) -> ApiResult<Option<Value>> {
     match records::resolve_ref(tx, s, caller, r)? {
         Some((rt, rec)) => {
             let slug = crate::accounts::slug_of(tx, &rec.household_id)?;
-            Ok(Some(card_json(tx, s, caller, rt, &rec, &slug)))
+            Ok(Some(card_json(tx, s, caller, rt, &rec, &slug)?))
         }
         None => Ok(None),
     }
