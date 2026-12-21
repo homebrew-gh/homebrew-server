@@ -162,3 +162,51 @@ async fn ts_TestInvP2JobRequeueSweep() {
     ts.run_jobs().await;
     assert_eq!(ts.count("SELECT count(*) FROM jobs WHERE kind = 'nosuchkind' AND status = 'failed'"), 1);
 }
+
+/// A job that edits a record on its own schedule signs as `job:<kind>`, goes through the same
+/// version check as anyone, and reaches only what the person it acts for could change.
+#[tokio::test]
+async fn TestInvJobWritesSayWhichJob() {
+    use homebrew_server::jobs::caller;
+    use homebrew_server::records;
+    let mut app = notes::app();
+    app.jobs.push((
+        "tidy",
+        handler(|ctx| async move {
+            let st = ctx.state.clone();
+            let p = ctx.payload.clone();
+            let kind_ctx = homebrew_server::jobs::JobCtx { state: ctx.state.clone(), id: ctx.id.clone(), kind: ctx.kind.clone(), payload: Value::Null, attempts: 1, cancel: ctx.cancel.clone() };
+            commit(&ctx, move |tx| {
+                let perm = |e: String| JobError::Permanent(e);
+                let who = caller(tx, &kind_ctx, p["as"].as_str().unwrap()).map_err(|e| perm(e.to_string()))?.ok_or_else(|| perm("no such person".into()))?;
+                let h = homebrew_server::accounts::household_tx(tx, &who, "home").map_err(|e| perm(e.public_text()))?;
+                let rt = st.app.record("note").unwrap();
+                let rec = records::visible_in(tx, &who, &h, rt, p["id"].as_str().unwrap()).map_err(|e| perm(e.public_text()))?;
+                records::edit(tx, &st, &who, &h, rt, &rec, json!({"body": "tidied"}).as_object().unwrap().clone(), p["version"].as_i64().unwrap()).map_err(|e| perm(e.public_text()))?;
+                Ok(())
+            })
+            .await
+        }),
+    ));
+    let ts = TestServer::new(app);
+    let (owner, member) = (ts.person("olive", false), ts.person("max", false));
+    let home = ts.household("home", &owner);
+    ts.join(&home, &member, "contributor");
+    let n = note(&ts, &owner, "home", "t", "private").await;
+    let get = || async { ts.get(&format!("/api/v1/households/home/notes/{}", id(&n)), b(&owner)).await.json };
+    let last_error = || ts.sql(|c| c.query_row("SELECT last_error FROM jobs WHERE kind = 'tidy' ORDER BY rowid DESC LIMIT 1", [], |r| r.get::<_, Option<String>>(0)).unwrap());
+    ts.enqueue("tidy", json!({"as": owner.id, "id": id(&n), "version": 1}));
+    ts.run_jobs().await;
+    let g = get().await;
+    assert_eq!((g["body"].clone(), g["updated_by"].clone(), g["created_by"].clone()), (json!("tidied"), json!("job:tidy"), json!(format!("user:{}", owner.id))), "{:?}", last_error());
+    // Stale: a newer edit is never overwritten.
+    let r = ts.patch(&format!("/api/v1/households/home/notes/{}", id(&n)), b(&owner), &json!({"expected_version": 2, "body": "mine"})).await;
+    assert_eq!((r.code(), r.json["updated_by"].clone()), (200, json!(format!("user:{}", owner.id))));
+    ts.enqueue("tidy", json!({"as": owner.id, "id": id(&n), "version": 2}));
+    ts.run_jobs().await;
+    assert_eq!((get().await["body"].clone(), last_error().as_deref()), (json!("mine"), Some("conflict")));
+    // Acting for someone who can't see the record finds nothing.
+    ts.enqueue("tidy", json!({"as": member.id, "id": id(&n), "version": 3}));
+    ts.run_jobs().await;
+    assert_eq!((get().await["body"].clone(), last_error().as_deref()), (json!("mine"), Some("not found")));
+}

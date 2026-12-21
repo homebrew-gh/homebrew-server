@@ -64,6 +64,12 @@ CREATE UNIQUE INDEX idx_items_external_id ON items (household_id, creator_user_i
 CREATE UNIQUE INDEX idx_items_change_seq ON items (change_seq);
 CREATE INDEX idx_items_note ON items (note_id, position);
 "#,
+}, Migration {
+    id: "notes_0002",
+    sql: r#"
+ALTER TABLE notes ADD COLUMN remind_utc TEXT;
+ALTER TABLE notes ADD COLUMN source_note_id TEXT REFERENCES notes(id);
+"#,
 }];
 
 struct NoteHooks;
@@ -94,9 +100,11 @@ pub fn record_types() -> Vec<RecordType> {
                 Field::new("archived", Kind::Bool).default(serde_json::json!(false)),
                 Field::new("related_note_id", Kind::Ref("note")),
                 Field::list("tags", "tags_json"),
+                Field::new("remind_utc", Kind::Timestamp),
+                Field::new("source_note_id", Kind::Ref("note")).masked(),
             ],
         )
-        .filters(&["pinned"])
+        .filters(&["pinned", "source_note_id"])
         .archived("archived")
         .hooks(NoteHooks),
         RecordType::new(

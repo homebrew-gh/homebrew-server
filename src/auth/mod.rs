@@ -27,6 +27,10 @@ pub enum CallerKind {
     Api,
     Mcp,
     PeerApp,
+    /// A registered job writing for a person on its own schedule (`jobs::caller`). Never a token.
+    Job(&'static str),
+    /// An importer writing for a person (`records::import_rows`). Never a token.
+    Importer(&'static str),
 }
 
 impl CallerKind {
@@ -38,6 +42,8 @@ impl CallerKind {
             CallerKind::Api => "api",
             CallerKind::Mcp => "mcp",
             CallerKind::PeerApp => "peer_app",
+            CallerKind::Job(_) => "job",
+            CallerKind::Importer(_) => "importer",
         }
     }
     fn from_token_kind(s: &str) -> Option<Self> {
@@ -101,12 +107,14 @@ impl Caller {
         }
     }
 
-    /// `user:<id>` for a person or a paired device, `agent:<token id>` for a key (B §4).
+    /// `user:<id>` for a person or a paired device, `agent:<token id>` for a key (B §4),
+    /// `job:<kind>` and `importer:<name>` for the server's own writers.
     pub fn provenance(&self) -> String {
-        if self.is_agent() {
-            format!("agent:{}", self.token_id.as_deref().unwrap_or(""))
-        } else {
-            format!("user:{}", self.user_id)
+        match self.kind {
+            CallerKind::Job(kind) => format!("job:{kind}"),
+            CallerKind::Importer(name) => format!("importer:{name}"),
+            _ if self.is_agent() => format!("agent:{}", self.token_id.as_deref().unwrap_or("")),
+            _ => format!("user:{}", self.user_id),
         }
     }
 

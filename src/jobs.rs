@@ -152,6 +152,14 @@ where
     }
 }
 
+/// The caller for record writes a job makes on its own schedule: it reaches what the person
+/// `user_id` could change, and signs as `job:<kind>`. `None` if the account isn't active or the
+/// kind isn't registered.
+pub fn caller(tx: &Transaction<'_>, ctx: &JobCtx, user_id: &str) -> rusqlite::Result<Option<crate::auth::Caller>> {
+    let Some((kind, _)) = ctx.state.jobs.get_key_value(ctx.kind.as_str()) else { return Ok(None) };
+    Ok(crate::backup::person_caller(tx, user_id)?.map(|c| crate::auth::Caller { kind: crate::auth::CallerKind::Job(kind), ..c }))
+}
+
 fn backoff(attempts: i64) -> i64 {
     let exp = (attempts - 1).clamp(0, 20) as u32;
     (30i64.saturating_mul(2i64.saturating_pow(exp))).min(3600)

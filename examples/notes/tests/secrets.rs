@@ -277,3 +277,60 @@ fn walk(p: &std::path::Path) -> Vec<std::path::PathBuf> {
     }
     out
 }
+
+/// A person's own stored secret (B §9): sealed to its row, owner, household and kind; opened only
+/// for them; invisible to admins; and covered by key rotation.
+#[tokio::test]
+async fn TestInvPersonalSecretBelongsToOnePerson() {
+    use homebrew_server::error::ApiError;
+    use homebrew_server::secrets::{open_user_credential, store_user_credential};
+    const URL: &str = "https://user:very-secret-access@bank.example/simple";
+    async fn open(ts: &TestServer, cid: &str, user: &str, house: &str, kind: &str) -> Option<String> {
+        let (st, a) = (ts.state.clone(), [cid.to_string(), user.to_string(), house.to_string(), kind.to_string()]);
+        ts.state.db.write(move |tx| -> Result<_, ApiError> { Ok(open_user_credential(tx, &st, &a[0], &a[1], &a[2], &a[3])?.map(|s| s.to_string())) }).await.unwrap()
+    }
+    async fn store(ts: &TestServer, user: &str, house: &str, kind: &str, label: &str, secret: &str) -> Result<String, ApiError> {
+        let (st, a) = (ts.state.clone(), [user.to_string(), house.to_string(), kind.to_string(), label.to_string(), secret.to_string()]);
+        ts.state.db.write(move |tx| store_user_credential(tx, &st, &a[0], &a[1], &a[2], &a[3], &a[4])).await
+    }
+    let w = world();
+    let ts = &w.ts;
+    let cid = store(ts, &w.owner.id, &w.home, "bank_access", "My bank", URL).await.unwrap();
+    assert_eq!(open(ts, &cid, &w.owner.id, &w.home, "bank_access").await.as_deref(), Some(URL));
+    assert!(ts.count("SELECT count(*) FROM credentials WHERE last_used_utc IS NOT NULL") == 1, "use isn't recorded");
+    for (what, u, h, k) in [("another person", &w.member.id, &w.home, "bank_access"), ("another household", &w.owner.id, &w.away, "bank_access"), ("another kind", &w.owner.id, &w.home, "other")] {
+        assert_eq!(open(ts, &cid, u, h, k).await, None, "{what} opened it");
+    }
+    ts.sql(|c| c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap());
+    assert!(!contains(&disk_bytes(ts), "very-secret-access"), "the secret is on disk in plain text");
+    // An admin can't list, replace or delete it, and learns nothing by trying.
+    let l = ts.get("/api/v1/admin/credentials", b(&w.admin)).await;
+    assert_eq!(l.json["credentials"], json!([]));
+    let ghost = homebrew_server::util::new_id();
+    for target in [&cid, &ghost] {
+        let p = format!("/api/v1/admin/credentials/{target}");
+        assert_eq!(ts.send("PUT", &p, b(&w.admin), Some(&json!({"secret": "x"}))).await.code(), 404);
+        assert_eq!(ts.delete(&p, b(&w.admin)).await.code(), 404);
+    }
+    assert_eq!(homebrew_server::secrets::server_credential(&ts.state, "bank_access").await, None, "a personal secret answered as the server's");
+    // A row handed to someone else in the database doesn't open.
+    ts.sql(|c| c.execute("UPDATE credentials SET owner_user_id = ?2 WHERE id = ?1", [&cid, &w.member.id]).unwrap());
+    assert_eq!(open(ts, &cid, &w.member.id, &w.home, "bank_access").await, None);
+    ts.sql(|c| c.execute("UPDATE credentials SET owner_user_id = ?2 WHERE id = ?1", [&cid, &w.owner.id]).unwrap());
+    // Someone who left the household can't have it used there.
+    ts.sql(|c| c.execute("DELETE FROM household_members WHERE user_id = ?1", [&w.owner.id]).unwrap());
+    assert_eq!(open(ts, &cid, &w.owner.id, &w.home, "bank_access").await, None, "a former member's secret still opens");
+    ts.join(&w.home, &w.owner, "owner");
+    // Bad input and non-members are refused, and nothing is stored.
+    for (u, h, k, l, s) in [
+        (&w.stranger.id, &w.home, "bank_access", "l", "s"), (&w.owner.id, &w.home, "Bad Kind", "l", "s"),
+        (&w.owner.id, &w.home, "bank_access", " ", "s"), (&w.owner.id, &w.home, "bank_access", "l", ""),
+    ] {
+        assert!(store(ts, u, h, k, l, s).await.is_err(), "{k} {l:?} {s:?}");
+    }
+    assert_eq!(ts.count("SELECT count(*) FROM credentials"), 1);
+    // Rotation re-seals it.
+    let (o, h) = (w.owner.id.clone(), w.home.clone());
+    let ts = rotate(w.ts).await;
+    assert_eq!(open(&ts, &cid, &o, &h, "bank_access").await.as_deref(), Some(URL));
+}

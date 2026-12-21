@@ -66,6 +66,22 @@ pub fn fmt_utc(t: OffsetDateTime) -> String {
     )
 }
 
+/// A client's timestamp, strictly: `YYYY-MM-DDTHH:MM:SS`, an optional fraction of one to three
+/// digits, and `Z`. Returned in [`fmt_utc`]'s one form, so stored text sorts as time.
+pub fn normalize_utc(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let frac_ok = match b.len() {
+        20 => true,
+        22..=24 => b[19] == b'.' && b[20..b.len() - 1].iter().all(u8::is_ascii_digit),
+        _ => false,
+    };
+    // The parser takes `t`, `z`, offsets and leap seconds; none of them is this form.
+    if !frac_ok || !s.is_ascii() || b[10] != b'T' || b[b.len() - 1] != b'Z' || &s[17..19] > "59" {
+        return None;
+    }
+    parse_utc(s).map(fmt_utc)
+}
+
 pub fn parse_utc(s: &str) -> Option<OffsetDateTime> {
     OffsetDateTime::parse(s, &Rfc3339).ok()
 }
