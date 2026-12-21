@@ -351,6 +351,11 @@ Accepted by Sam on 21 Dec 2026 as FiatLife's PROPOSALS F1–F4 and F12. None of 
   each record naming it then takes a change number without a new version. This is a narrow exception
   to B §16 rule 1: it shows that a hidden record exists, and nothing else. Off unless a field asks.
   App hooks that receive a `Record` outside `card`, `search_text` and `read_extras` get the real id.
+- **Always-shared types** (21 Dec 2026). `RecordType::always_shared()`: a record of the type is
+  `household` when no visibility is sent, and `private` is refused (`400`, `visibility`) on create,
+  edit and import. For records a household only makes sense of together.
+- **Filters that know who asks** (21 Dec 2026). The list route calls `list_filter_for(state, caller,
+  key, value)`, which by default is `list_filter`, so existing apps change nothing.
 - **The notes example** gained `notes_0002` (`remind_utc`, `source_note_id`) to test these.
 
 ### Test names
