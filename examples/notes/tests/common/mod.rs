@@ -18,7 +18,12 @@ pub struct World {
 }
 
 pub fn world() -> World {
-    let ts = TestServer::new(notes::app());
+    world_with(notes::app())
+}
+
+/// The same world on an app the test changed first.
+pub fn world_with(app: homebrew_server::App) -> World {
+    let ts = TestServer::new(app);
     let owner = ts.person("olive", false);
     let member = ts.person("max", false);
     let reader = ts.person("rita", false);

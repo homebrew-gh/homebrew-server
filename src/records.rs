@@ -221,6 +221,11 @@ pub trait RecordHooks: Send + Sync {
     fn list_filter(&self, _s: &State, _key: &str, _value: &str) -> Option<ApiResult<(String, Vec<SqlValue>)>> {
         None
     }
+    /// A filter whose meaning depends on who asks (`?whose=me`). The list route calls this one; by
+    /// default it is [`RecordHooks::list_filter`].
+    fn list_filter_for(&self, s: &State, _caller: &Caller, key: &str, value: &str) -> Option<ApiResult<(String, Vec<SqlValue>)>> {
+        self.list_filter(s, key, value)
+    }
     /// Body keys the app handles itself (`files`), passed to `write_extras` after the row exists.
     fn extra_keys(&self) -> &'static [&'static str] {
         &[]
@@ -295,6 +300,8 @@ pub struct RecordType {
     pub filters: Vec<&'static str>,
     /// A yes/no field hiding the record from lists unless `include_archived=true`.
     pub archived_field: Option<&'static str>,
+    /// Always `household` (see [`RecordType::always_shared`]).
+    pub always_shared: bool,
     pub hooks: Arc<dyn RecordHooks>,
 }
 
@@ -309,6 +316,7 @@ impl RecordType {
             order: Order { column: "created_utc", desc: true },
             filters: vec![],
             archived_field: None,
+            always_shared: false,
             hooks: Arc::new(NoHooks),
         }
     }
@@ -333,6 +341,12 @@ impl RecordType {
     }
     pub fn archived(mut self, f: &'static str) -> Self {
         self.archived_field = Some(f);
+        self
+    }
+    /// Every record of this type is shared with the household: that is what one gets when no
+    /// visibility is sent, and `private` is refused on create, edit and import.
+    pub fn always_shared(mut self) -> Self {
+        self.always_shared = true;
         self
     }
     pub fn hooks(mut self, h: impl RecordHooks + 'static) -> Self {
@@ -929,7 +943,9 @@ fn owner_and_visibility(
         (parent.owner_user_id.clone(), parent.visibility.clone())
     } else {
         let vis = match control.get("visibility") {
+            None | Some(Value::Null) if rt.always_shared => "household".to_string(),
             None | Some(Value::Null) => default_visibility(tx, &h.id)?.to_string(),
+            Some(Value::String(v)) if v == "private" && rt.always_shared => return Err(ApiError::Validation("visibility".into())),
             Some(Value::String(v)) if v == "private" || v == "household" => v.clone(),
             _ => return Err(ApiError::Validation("visibility".into())),
         };
@@ -1321,6 +1337,7 @@ pub fn edit(
     }
     let new_vis = match control.get("visibility") {
         None => None,
+        Some(Value::String(v)) if v == "private" && rt.always_shared => return Err(ApiError::Validation("visibility".into())),
         Some(Value::String(v)) if v == "private" || v == "household" => {
             if v != &rec.visibility {
                 if rt.parent.is_some() {
@@ -1652,7 +1669,7 @@ async fn list_route(AxState(s): AxState<State>, Extension(ctx): Extension<Ctx>, 
                 if rt.filters.contains(&k.as_str()) || LIST_PARAMS.contains(&k.as_str()) {
                     continue;
                 }
-                if let Some(r) = rt.hooks.list_filter(&st, k, v) {
+                if let Some(r) = rt.hooks.list_filter_for(&st, &caller, k, v) {
                     let (cond, ps) = r?;
                     wh.push(cond);
                     p.extend(ps);
