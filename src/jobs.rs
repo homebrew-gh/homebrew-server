@@ -106,8 +106,26 @@ async fn claim(s: &State) -> Result<Option<Claimed>, DbError> {
         .await
 }
 
+/// Why a job's commit rolled back.
+enum NotCommitted {
+    /// The job's own part failed.
+    Job(JobError),
+    /// The lease is gone, or the database refused.
+    Db(DbError),
+}
+impl From<DbError> for NotCommitted {
+    fn from(e: DbError) -> Self {
+        NotCommitted::Db(e)
+    }
+}
+impl From<rusqlite::Error> for NotCommitted {
+    fn from(e: rusqlite::Error) -> Self {
+        NotCommitted::Db(e.into())
+    }
+}
+
 /// Commit a job's result fenced on its lease: `f` runs in the same transaction that marks the job
-/// done. If the lease is gone, nothing is written.
+/// done. If the lease is gone or `f` fails, nothing is written.
 pub async fn commit<T, F>(ctx: &JobCtx, f: F) -> Result<T, JobError>
 where
     T: Send + 'static,
@@ -117,9 +135,9 @@ where
     let id = ctx.id.clone();
     let me = s.worker_id.clone();
     let now = s.now();
-    let r: Result<Result<T, JobError>, DbError> = s
+    let r = s
         .db
-        .write(move |tx| -> Result<Result<T, JobError>, DbError> {
+        .write(move |tx| -> Result<T, NotCommitted> {
             let held: bool = tx
                 .query_row(
                     "SELECT 1 FROM jobs WHERE id = ?1 AND status = 'running' AND leased_by = ?2 AND lease_expires_utc > ?3",
@@ -129,27 +147,23 @@ where
                 .optional()?
                 .unwrap_or(false);
             if !held {
-                return Err(DbError::Other("lease lost".into()));
+                return Err(DbError::Other("lease lost".into()).into());
             }
-            let out = match f(tx) {
-                Ok(v) => v,
-                Err(e) => return Ok(Err(e)),
-            };
+            let out = f(tx).map_err(NotCommitted::Job)?;
             let n = tx.execute(
                 "UPDATE jobs SET status = 'done', leased_by = NULL, lease_expires_utc = NULL, finished_utc = ?3 WHERE id = ?1 AND status = 'running' AND leased_by = ?2",
                 params![id, me, now],
             )?;
             if n != 1 {
-                return Err(DbError::Other("lease lost".into()));
+                return Err(DbError::Other("lease lost".into()).into());
             }
-            Ok(Ok(out))
+            Ok(out)
         })
         .await;
-    match r {
-        Ok(Ok(v)) => Ok(v),
-        Ok(Err(e)) => Err(e),
-        Err(e) => Err(JobError::Permanent(format!("commit: {e}"))),
-    }
+    r.map_err(|e| match e {
+        NotCommitted::Job(e) => e,
+        NotCommitted::Db(e) => JobError::Permanent(format!("commit: {e}")),
+    })
 }
 
 /// The caller for record writes a job makes on its own schedule: it reaches what the person
