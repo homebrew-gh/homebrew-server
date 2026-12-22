@@ -12,7 +12,7 @@ security-critical code instead of four. It is a port of TimeStamp's rules (TimeS
 
 **The rule for what goes in:** a part goes in the crate only if every one of the four apps needs it
 unchanged. Each app keeps its own record tables, routes, cards, MCP tools, job kinds, importer
-mapping and integrations (SimpleFIN, price feeds, AI). Nothing names an app: a build test fails if
+mapping and integrations (SimpleFIN, AI). Nothing names an app: a build test fails if
 the source mentions `cypherlog`, `fiatlife`, `nomoxcel` or `erv`, or any app's record type.
 
 **Normative sources, in order:** BACKEND.md (must build as written; changes proposed in
@@ -375,6 +375,21 @@ is off unless an app asks, so an app that moves to this version changes nothing.
 - **A check before a restore** (N2). `RecordHooks::before_restore` can refuse, for the record and for
   each child that would come back with it; a refusal leaves everything deleted. It does nothing by
   default.
+
+### The bitcoin price (22 Dec 2026)
+
+Accepted by Sam on 22 Dec 2026 as NoMoXcel's PROPOSALS N6. Off unless an app asks for it, so an app that
+moves to this version changes nothing.
+
+- **`bitcoin`** has an hourly job an app adds to its `jobs` and `scheduler`: `bitcoin::job` and
+  `bitcoin::producer`. It asks the admin's own Mempool (`<APP>_MEMPOOL_URL`), then mempool.space, then
+  Coinbase if the app says `or_coinbase()`, and keeps the first answer in `server_meta` as `btc_price_json`
+  (`{usd, as_of_utc, source}`), unrounded. When nobody answers, the last one stays with its time.
+  `<APP>_BTC_PRICE=off` stops every request.
+- An app can hook a step of its own into the transaction that keeps the price, and says when it wants one.
+- `Prices::mempools(path)` and `ask` let an app ask the same two Mempools for something else, such as past
+  prices, under the same rules: public sources only by https and never at a local address, the admin's own
+  only at a local address the outbound allowlist names.
 
 ### Test names
 
