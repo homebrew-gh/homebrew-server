@@ -228,6 +228,22 @@ impl Outbound {
         Self::body_capped(resp, if user { 64 * 1024 } else { 2 * 1024 * 1024 }).await.map_err(|_| DELIVERY_FAILED)
     }
 
+    /// GET JSON from another app of the suite with a person's key for it (capped at 2 MiB). `Err`
+    /// holds the status when there was one.
+    pub async fn get_json_admin(&self, url: &str, bearer: &str) -> Result<Value, Option<u16>> {
+        let u = self.check(false, url).map_err(|_| None)?;
+        let resp = self.client(false).get(u).bearer_auth(bearer).send().await.map_err(|e| {
+            tracing::warn!(target: "outbound", "request failed: {}", e.without_url());
+            None
+        })?;
+        if !resp.status().is_success() {
+            tracing::warn!(target: "outbound", "remote answered {}", resp.status());
+            return Err(Some(resp.status().as_u16()));
+        }
+        let bytes = Self::body_capped(resp, 2 * 1024 * 1024).await.map_err(|_| None)?;
+        serde_json::from_slice(&bytes).map_err(|_| None)
+    }
+
     /// GET a URL (feeds and the like) with a body cap.
     pub async fn get_bytes(&self, user: bool, url: &str, cap: usize) -> Result<Vec<u8>, &'static str> {
         let u = self.check(user, url).map_err(|_| DELIVERY_FAILED)?;

@@ -157,6 +157,12 @@ Each module names the BACKEND section it builds and the TimeStamp text it ports.
   the app's types supply.
 - `POST /backlinks` (always `202`, 60 a minute per token), `record_backlinks`, `GET /peer-cards`
   through the outbound client with stored `peer_app` credentials.
+- `interop::ask_peer(state, user, app, path)`: a `GET` on another app with the key that person gave
+  for it, never another's, within 4 seconds. The answer, or `NotConnected`, `Refused` or
+  `Unavailable`. `GET /me/peer-tokens` also lists `peers`, the apps this server can reach.
+- The `peer` scope (`Scope::Peer`), for `peer_app` tokens only. A route marked with it is one an app
+  keeps for the suite's other apps, and a token holding only `peer` opens nothing else. People and
+  agents never hold it (`examples/notes/tests/peers.rs`).
 - Card format: TimeStamp's, with `household` for `archive` until contract v0 decides.
 
 ### 3.13 `files` — content-addressed files (B §11; TS §10.6)

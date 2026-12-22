@@ -23,6 +23,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 [dev-dependencies]
+axum = { version = "0.7", features = ["json", "macros"] }
 nostr = { version = "0.44", default-features = false, features = ["std", "nip44", "nip59"] }
 rand = "0.8"
 time = "0.3"
