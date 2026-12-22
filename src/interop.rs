@@ -448,6 +448,58 @@ async fn peer_cards_route(AxState(s): AxState<State>, Extension(ctx): Extension<
     Ok(Json(json!({"cards": out})).into_response())
 }
 
+/// Why another app gave no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerError {
+    /// This server doesn't know where the app is, or the person hasn't given it a key.
+    NotConnected,
+    /// The app turned the person's key down: it was removed there, or doesn't allow this.
+    Refused,
+    /// The app is down, or its answer couldn't be read.
+    Unavailable,
+}
+
+impl PeerError {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PeerError::NotConnected => "not_connected",
+            PeerError::Refused => "refused",
+            PeerError::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// How long another app may take: a page waits on this, and an app that is stopped may never answer.
+const PEER_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// `GET <path>` on another app with the key this person gave for it, never anyone else's. `path`
+/// starts at `/api/v1/` and is the app's own to build: nothing from a request goes in unencoded.
+pub async fn ask_peer(s: &State, user_id: &str, app: &str, path: &str) -> Result<Value, PeerError> {
+    let base = s.cfg.peers.get(app).ok_or(PeerError::NotConnected)?;
+    let (uid, name) = (user_id.to_string(), app.to_string());
+    let (id, household, blob) = s
+        .db
+        .read(move |tx| -> Result<Option<(String, Option<String>, Vec<u8>)>, DbError> {
+            Ok(tx
+                .query_row(
+                    "SELECT id, household_id, secret_encrypted FROM credentials WHERE owner_user_id = ?1 AND kind = 'peer_app' AND label = ?2",
+                    params![uid, name],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?)
+        })
+        .await
+        .map_err(|_| PeerError::Unavailable)?
+        .ok_or(PeerError::NotConnected)?;
+    let token = s.secrets.open_credential(&id, Some(user_id), household.as_deref(), "peer_app", &blob).ok_or(PeerError::Refused)?;
+    let url = format!("{}{path}", base.trim_end_matches('/'));
+    match tokio::time::timeout(PEER_WAIT, s.outbound.get_json_admin(&url, &token)).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(Some(401 | 403))) => Err(PeerError::Refused),
+        _ => Err(PeerError::Unavailable),
+    }
+}
+
 async fn list_peer_tokens(AxState(s): AxState<State>, Extension(ctx): Extension<Ctx>) -> ApiResult<Response> {
     let caller = ctx.caller()?.clone();
     let rows = s
@@ -465,7 +517,9 @@ async fn list_peer_tokens(AxState(s): AxState<State>, Extension(ctx): Extension<
             Ok(v)
         })
         .await?;
-    Ok(Json(json!({"peer_tokens": rows})).into_response())
+    // `peers`: the apps this server knows how to reach, connected or not.
+    let peers: Vec<&String> = s.cfg.peers.keys().collect();
+    Ok(Json(json!({"peer_tokens": rows, "peers": peers})).into_response())
 }
 
 /// `{app, token}`: a `peer_app` token the person minted in another app, stored encrypted.

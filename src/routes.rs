@@ -26,6 +26,8 @@ pub enum Scope {
     Draft,
     Write,
     Backlink,
+    /// Another app of the suite, on the routes this app keeps for that and no others.
+    Peer,
 }
 
 impl Scope {
@@ -35,6 +37,7 @@ impl Scope {
             Scope::Draft => "draft",
             Scope::Write => "write",
             Scope::Backlink => "backlink",
+            Scope::Peer => "peer",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -43,6 +46,7 @@ impl Scope {
             "draft" => Some(Scope::Draft),
             "write" => Some(Scope::Write),
             "backlink" => Some(Scope::Backlink),
+            "peer" => Some(Scope::Peer),
             _ => None,
         }
     }

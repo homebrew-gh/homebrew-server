@@ -545,7 +545,7 @@ fn allowed_scopes(kind: &str) -> Option<&'static [&'static str]> {
     match kind {
         "api" | "device" => Some(&["read", "draft", "write"]),
         "mcp" => Some(&["read", "draft"]),
-        "peer_app" => Some(&["read", "backlink"]),
+        "peer_app" => Some(&["read", "backlink", "peer"]),
         _ => None,
     }
 }
