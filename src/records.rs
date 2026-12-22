@@ -92,6 +92,10 @@ pub enum Kind {
     Timestamp,
     /// A plain decimal: `^-?[0-9]{1,15}(\.[0-9]{1,8})?$`.
     Money,
+    /// A decimal that must keep every digit it was written with: like `Money`, with up to
+    /// `max_decimals` digits after the point (30 at most). Text only: a JSON number would pass
+    /// through floating point and lose digits.
+    Decimal { max_decimals: u8 },
     /// ISO 4217, `BTC` or `SAT`.
     Currency,
     Enum(&'static [&'static str]),
@@ -197,6 +201,15 @@ pub struct WriteCtx<'a> {
     pub before: Option<&'a Record>,
 }
 
+/// What a client can do to a record of a type (see [`RecordType::only_operations`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Write {
+    Create,
+    Edit,
+    /// Soft and hard delete, and restore, which undoes one.
+    Delete,
+}
+
 /// Rules the crate leaves to the app.
 pub trait RecordHooks: Send + Sync {
     /// Checks on the whole record after merging (cross-field rules). Runs before anything is written.
@@ -209,6 +222,12 @@ pub trait RecordHooks: Send + Sync {
     }
     /// After the row is written (same transaction): update other rows that depend on it.
     fn after_write(&self, _tx: &Transaction<'_>, _ctx: &WriteCtx<'_>, _rec: &Record) -> ApiResult<()> {
+        Ok(())
+    }
+    /// Before a deleted record comes back, in the same transaction: an error refuses the whole
+    /// restore. Children restored with their parent each get their own call, after the parent's row
+    /// is back.
+    fn before_restore(&self, _tx: &Transaction<'_>, _ctx: &WriteCtx<'_>, _rec: &Record) -> ApiResult<()> {
         Ok(())
     }
     /// After a hard delete of this record (its children each get their own call first), in the same
@@ -302,6 +321,8 @@ pub struct RecordType {
     pub archived_field: Option<&'static str>,
     /// Always `household` (see [`RecordType::always_shared`]).
     pub always_shared: bool,
+    /// Writes no route or draft offers (see [`RecordType::only_operations`]). Empty by default.
+    pub closed: Vec<Write>,
     pub hooks: Arc<dyn RecordHooks>,
 }
 
@@ -317,6 +338,7 @@ impl RecordType {
             filters: vec![],
             archived_field: None,
             always_shared: false,
+            closed: vec![],
             hooks: Arc::new(NoHooks),
         }
     }
@@ -348,6 +370,18 @@ impl RecordType {
     pub fn always_shared(mut self) -> Self {
         self.always_shared = true;
         self
+    }
+    /// Leave these writes to the app's own operations, for records that must add up with others: no
+    /// route is registered for them and no draft may ask for them. App code can still call
+    /// [`create`], [`edit`], [`soft_delete`], [`hard_delete`] and [`restore`]. Deleting a parent still
+    /// deletes its children, so close the parent's type too where that matters.
+    pub fn only_operations(mut self, writes: &[Write]) -> Self {
+        self.closed.extend_from_slice(writes);
+        self
+    }
+    /// Whether the public routes and drafts offer this write.
+    pub fn offers(&self, w: Write) -> bool {
+        !self.closed.contains(&w)
     }
     pub fn hooks(mut self, h: impl RecordHooks + 'static) -> Self {
         self.hooks = Arc::new(h);
@@ -382,13 +416,18 @@ fn valid_date(s: &str) -> bool {
 }
 
 pub fn valid_money(s: &str) -> bool {
+    valid_decimal(s, 8)
+}
+
+/// A plain decimal with up to 15 digits before the point and `max_decimals` after it (30 at most).
+pub fn valid_decimal(s: &str, max_decimals: u8) -> bool {
     let t = s.strip_prefix('-').unwrap_or(s);
     let mut parts = t.splitn(2, '.');
     let int = parts.next().unwrap_or("");
     let frac = parts.next();
     (1..=15).contains(&int.len())
         && int.bytes().all(|b| b.is_ascii_digit())
-        && frac.map(|f| (1..=8).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit())).unwrap_or(true)
+        && frac.map(|f| (1..=usize::from(max_decimals.min(30))).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit())).unwrap_or(true)
 }
 
 fn valid_currency(s: &str) -> bool {
@@ -449,6 +488,13 @@ fn check_value(f: &Field, v: &Value) -> ApiResult<Option<SqlValue>> {
                 return Err(bad());
             }
             SqlValue::Text(s)
+        }
+        Kind::Decimal { max_decimals } => {
+            let s = v.as_str().ok_or_else(bad)?;
+            if !valid_decimal(s, max_decimals) {
+                return Err(bad());
+            }
+            SqlValue::Text(s.to_string())
         }
         Kind::Currency => {
             let s = v.as_str().ok_or_else(bad)?;
@@ -1475,14 +1521,16 @@ pub fn restore(tx: &Transaction<'_>, s: &State, caller: &Caller, h: &Household, 
             }
         }
     }
-    restore_inner(tx, s, rt, rec, &when, &caller.provenance())?;
-    let r = load(tx, rt, &rec.id)?.ok_or(ApiError::NotFound)?;
     let wctx = WriteCtx { state: s, caller, household: h, today: s.today(), before: Some(rec) };
+    restore_inner(tx, &wctx, rt, rec, &when)?;
+    let r = load(tx, rt, &rec.id)?.ok_or(ApiError::NotFound)?;
     rt.hooks.after_write(tx, &wctx, &r)?;
     Ok(r)
 }
 
-fn restore_inner(tx: &Transaction<'_>, s: &State, rt: &RecordType, rec: &Record, when: &str, by: &str) -> ApiResult<()> {
+fn restore_inner(tx: &Transaction<'_>, ctx: &WriteCtx<'_>, rt: &RecordType, rec: &Record, when: &str) -> ApiResult<()> {
+    let own = WriteCtx { state: ctx.state, caller: ctx.caller, household: ctx.household, today: ctx.today.clone(), before: Some(rec) };
+    rt.hooks.before_restore(tx, &own, rec)?;
     if let Some(e) = &rec.external_id {
         let taken: Option<i64> = tx
             .query_row(
@@ -1502,14 +1550,14 @@ fn restore_inner(tx: &Transaction<'_>, s: &State, rt: &RecordType, rec: &Record,
     let seq = next_change_seq(tx)?;
     tx.execute(
         &format!("UPDATE {} SET deleted_utc = NULL, change_seq = ?2, updated_by = ?3 WHERE id = ?1", rt.table),
-        params![rec.id, seq, by],
+        params![rec.id, seq, ctx.caller.provenance()],
     )
     .map_err(constraint_conflict)?;
-    for crt in children(s, rt) {
+    for crt in children(ctx.state, rt) {
         let extra = format!("AND deleted_utc = '{}'", when.replace('\'', ""));
         for cid in child_ids(tx, crt, &rec.id, &extra)? {
             if let Some(c) = load(tx, crt, &cid)? {
-                restore_inner(tx, s, crt, &c, when, by)?;
+                restore_inner(tx, ctx, crt, &c, when)?;
             }
         }
     }
@@ -1564,16 +1612,23 @@ const LIST_PARAMS: &[&str] = &["limit", "cursor", "include_archived", "deleted"]
 // ---- Routes ----
 
 pub fn register(t: &mut RouteTable) {
-    let names: Vec<(&'static str, &'static str)> = t.state().app.records.iter().map(|r| (r.name, r.plural)).collect();
-    for (name, plural) in names {
+    let types: Vec<(&'static str, &'static str, [bool; 3])> =
+        t.state().app.records.iter().map(|r| (r.name, r.plural, [Write::Create, Write::Edit, Write::Delete].map(|w| r.offers(w)))).collect();
+    for (name, plural, [create, edit, delete]) in types {
         let base = format!("/households/{{slug}}/{plural}");
         let one = format!("{base}/{{id}}");
         t.add(Method::GET, &base, Access::Token(Scope::Read), move |s, e, p, q| list_route(s, e, p, q, name));
-        t.add(Method::POST, &base, Access::Token(Scope::Write), move |s, e, p, b| create_route(s, e, p, b, name));
+        if create {
+            t.add(Method::POST, &base, Access::Token(Scope::Write), move |s, e, p, b| create_route(s, e, p, b, name));
+        }
         t.add(Method::GET, &one, Access::Token(Scope::Read), move |s, e, p| get_route(s, e, p, name));
-        t.add(Method::PATCH, &one, Access::Token(Scope::Write), move |s, e, p, b| patch_route(s, e, p, b, name));
-        t.add(Method::DELETE, &one, Access::Token(Scope::Write), move |s, e, p, q| delete_route(s, e, p, q, name));
-        t.add(Method::POST, &format!("{one}/restore"), Access::Token(Scope::Write), move |s, e, p| restore_route(s, e, p, name));
+        if edit {
+            t.add(Method::PATCH, &one, Access::Token(Scope::Write), move |s, e, p, b| patch_route(s, e, p, b, name));
+        }
+        if delete {
+            t.add(Method::DELETE, &one, Access::Token(Scope::Write), move |s, e, p, q| delete_route(s, e, p, q, name));
+            t.add(Method::POST, &format!("{one}/restore"), Access::Token(Scope::Write), move |s, e, p| restore_route(s, e, p, name));
+        }
     }
     t.add(Method::GET, "/households/{slug}/search", Access::Token(Scope::Read), search_route);
     t.add(Method::GET, "/records/{ref}", Access::Token(Scope::Read), get_by_ref_route);

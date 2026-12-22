@@ -96,6 +96,12 @@ fn note_of(b: &Map<String, Value>) -> ApiResult<Option<String>> {
     }
 }
 
+/// The type a draft writes: refused when unknown, or when the app leaves that write to its operations.
+fn draftable<'a>(s: &'a State, record_type: &str, edits: bool) -> ApiResult<&'a records::RecordType> {
+    let write = if edits { records::Write::Edit } else { records::Write::Create };
+    s.app.record(record_type).filter(|rt| rt.offers(write)).ok_or(ApiError::Validation("record_type".into()))
+}
+
 /// Check a draft at creation: an unknown type is `400`; an edit's target must be visible; a link's
 /// records follow the link rule (TS §12.4).
 fn check_new_draft(
@@ -139,7 +145,7 @@ fn check_new_draft(
         }
         return Ok(None);
     }
-    let rt = s.app.record(record_type).ok_or(ApiError::Validation("record_type".into()))?;
+    let rt = draftable(s, record_type, target.is_some())?;
     let Some(tid) = target else { return Ok(None) };
     if uuid::Uuid::parse_str(tid).is_err() {
         return Err(ApiError::NotFound);
@@ -289,7 +295,7 @@ pub fn approve(tx: &Transaction<'_>, s: &State, caller: &Caller, slug: &str, id:
         }
         (json!({"ref": to, "relation": rel, "from_ref": from, "removed": remove}), rt.name, rec.id.clone())
     } else {
-        let rt = s.app.record(&record_type).ok_or(ApiError::Validation("record_type".into()))?;
+        let rt = draftable(s, &record_type, target.is_some())?;
         match target {
             None => {
                 let rec = match records::create(tx, s, caller, &h, rt, content)? {

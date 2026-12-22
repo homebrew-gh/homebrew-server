@@ -358,6 +358,24 @@ Accepted by Sam on 21 Dec 2026 as FiatLife's PROPOSALS F1–F4 and F12. None of 
   key, value)`, which by default is `list_filter`, so existing apps change nothing.
 - **The notes example** gained `notes_0002` (`remind_utc`, `source_note_id`) to test these.
 
+### Added for NoMoXcel (M1, 22 Dec 2026)
+
+Accepted by Sam on 22 Dec 2026 as NoMoXcel's PROPOSALS N1 and N2. None of it names the app. All of it
+is off unless an app asks, so an app that moves to this version changes nothing.
+
+- **`Kind::Decimal { max_decimals }`** (N1). Like `Money`, with up to `max_decimals` digits after the
+  point (30 at most) for figures that must keep every digit. Text only: a JSON number is a `400`,
+  because it would pass through floating point. `Money` still takes 8.
+- **Types only operations write** (N2). `RecordType::only_operations(&[Write::Create, …])`: no route is
+  registered for those writes, so they answer `405`, or `404` for `/{id}/restore`, whose path is gone.
+  They are missing from `openapi.json`. `Write::Delete` covers soft and hard delete and restore. A draft
+  asking for one is a `400` (`record_type`) when made, changed or approved; an older one is kept and can
+  be thrown away. App code can still call `records::create`, `edit`, `soft_delete`, `hard_delete` and
+  `restore`. Deleting a parent still deletes its children, and link routes are unaffected.
+- **A check before a restore** (N2). `RecordHooks::before_restore` can refuse, for the record and for
+  each child that would come back with it; a refusal leaves everything deleted. It does nothing by
+  default.
+
 ### Test names
 
 The ported tests are named `ts_<TimeStamp name>` as §6 says. The rule 16 test is
