@@ -272,7 +272,7 @@ pub fn server_nostr_keys(s: &State) -> Option<nostr::Keys> {
 }
 
 /// NIP-17: a gift-wrapped private message from the server's key, sent to the person's relays.
-/// Each relay URL is a URL the person typed: never local.
+/// A relay URL is one the person typed: never local, except the relay this server was set up with.
 async fn send_nostr_dm(s: &State, to_hex: &str, relays: &[String], message: &str) -> Result<(), &'static str> {
     use nostr::JsonUtil;
     let keys = server_nostr_keys(s).ok_or(DELIVERY_FAILED)?;
@@ -281,7 +281,8 @@ async fn send_nostr_dm(s: &State, to_hex: &str, relays: &[String], message: &str
     let msg = json!(["EVENT", serde_json::from_str::<Value>(&ev.as_json()).map_err(|_| DELIVERY_FAILED)?]).to_string();
     let mut any = false;
     for r in relays.iter().take(5) {
-        if publish_ws(r, &msg).await.is_ok() {
+        let own = s.cfg.nostr_relay.as_deref() == Some(r.as_str());
+        if publish_ws(r, &msg, own).await.is_ok() {
             any = true;
         }
     }
@@ -292,7 +293,9 @@ async fn send_nostr_dm(s: &State, to_hex: &str, relays: &[String], message: &str
     }
 }
 
-async fn publish_ws(relay: &str, msg: &str) -> Result<(), ()> {
+/// `own`: the relay beside this server, the only one that may be local. A relay that refuses the
+/// event counts as a failure.
+async fn publish_ws(relay: &str, msg: &str, own: bool) -> Result<(), ()> {
     use futures_util::SinkExt;
     let u = url::Url::parse(relay).map_err(|_| ())?;
     if u.scheme() != "wss" && u.scheme() != "ws" {
@@ -301,15 +304,25 @@ async fn publish_ws(relay: &str, msg: &str) -> Result<(), ()> {
     let host = u.host_str().ok_or(())?.to_string();
     let port = u.port_or_known_default().ok_or(())?;
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port)).await.map_err(|_| ())?.collect();
-    let addr = addrs.into_iter().find(|a| crate::outbound::ip_allowed(a.ip())).ok_or(())?;
+    let addr = addrs.into_iter().find(|a| own || crate::outbound::ip_allowed(a.ip())).ok_or(())?;
     let fut = async {
         let tcp = tokio::net::TcpStream::connect(addr).await.map_err(|_| ())?;
         let (mut ws, _) = tokio_tungstenite::client_async_tls(relay, tcp).await.map_err(|_| ())?;
         ws.send(tokio_tungstenite::tungstenite::Message::Text(msg.to_string().into())).await.map_err(|_| ())?;
         // Wait briefly for the relay's OK; the message is sent either way.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), futures_util::StreamExt::next(&mut ws)).await;
+        let mut refused = false;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(Ok(m)) = futures_util::StreamExt::next(&mut ws).await {
+                let v: Value = m.to_text().ok().and_then(|t| serde_json::from_str(t).ok()).unwrap_or_default();
+                if v[0] == "OK" {
+                    refused = v[2] == false;
+                    break;
+                }
+            }
+        })
+        .await;
         let _ = ws.close(None).await;
-        Ok::<(), ()>(())
+        if refused { Err(()) } else { Ok(()) }
     };
     tokio::time::timeout(std::time::Duration::from_secs(15), fut).await.map_err(|_| ())?
 }
@@ -584,5 +597,5 @@ async fn verify_route(AxState(s): AxState<State>, Extension(ctx): Extension<Ctx>
 async fn sender_route(AxState(s): AxState<State>) -> ApiResult<Response> {
     let k = server_nostr_keys(&s).ok_or(ApiError::NotFound)?;
     let npub = nostr::ToBech32::to_bech32(&k.public_key()).map_err(ApiError::internal)?;
-    Ok(Json(json!({"npub": npub, "pubkey": k.public_key().to_hex()})).into_response())
+    Ok(Json(json!({"npub": npub, "pubkey": k.public_key().to_hex(), "relay": s.cfg.nostr_relay, "relay_addresses": s.cfg.nostr_relay_addresses})).into_response())
 }

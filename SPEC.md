@@ -51,7 +51,7 @@ Each module names the BACKEND section it builds and the TimeStamp text it ports.
 - `<app>.lock`: one process per data folder, for `serve` and every CLI command.
 - Crash-safe file writes: temporary name, `fsync`, rename, `fsync` of the folder.
 - `Config` with the app's prefix (`<APP>_DATA`, `_LISTEN`, `_PUBLIC_URL`, `_ALSO_URLS`, `_TRUSTED_PROXIES`,
-  `_SMTP_*`, `_OUTBOUND_ALLOW`, `_PEER_<NAME>_URL`, `_TIMEZONE`), from flags and environment.
+  `_SMTP_*`, `_OUTBOUND_ALLOW`, `_NOSTR_RELAY`, `_NOSTR_RELAY_ADDRESSES`, `_PEER_<NAME>_URL`, `_TIMEZONE`), from flags and environment.
 
 ### 3.2 `db` — store and migrations (B §2, §14)
 - Opens `app.db` in WAL with foreign keys on; `with_write(|tx| …)` and `with_read(|conn| …)`.
@@ -175,7 +175,10 @@ Each module names the BACKEND section it builds and the TimeStamp text it ports.
 - `notification_channels` (encrypted config), `email`, `nostr_dm` (NIP-17 from
   `secrets/nostr.key`), `shoutrrr` (telegram, discord, pushover, slack), `webhook` (ntfy, gotify,
   matrix through the outbound client); a channel counts after a confirmed test; `delivery failed` as
-  the only error text; apps register their events, `backup_failure` is built in and on.
+  the only error text; apps register their events, `backup_failure` is built in and on. A message never
+  goes to a relay at a local address, except the one named by `<APP>_NOSTR_RELAY`. The server waits for
+  a relay's `OK`, whatever else it says first, and a refusal is a failed delivery. `GET /notifications/nostr-sender` tells the sender's key, that relay, and where people's
+  own apps find it (`<APP>_NOSTR_RELAY_ADDRESSES`).
 
 ### 3.15 `backup` — backups, restore, export (B §13)
 - Nightly `VACUUM INTO`, 14 kept (configurable), `backup_failure` on error; restore sets a new

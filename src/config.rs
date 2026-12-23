@@ -34,6 +34,11 @@ pub struct Config {
     pub smtp: Option<SmtpConfig>,
     /// Hosts or CIDRs admin integrations may reach on local addresses.
     pub outbound_allow: Vec<String>,
+    /// A Nostr relay beside this server, such as a box's own. The only relay at a local address that
+    /// notices may go to. Set by whoever runs the server, never by a request.
+    pub nostr_relay: Option<String>,
+    /// Where people's own Nostr apps find that relay.
+    pub nostr_relay_addresses: Vec<String>,
     /// Other apps in the suite, by name.
     pub peers: BTreeMap<String, String>,
     /// IANA zone for daily jobs. Empty means UTC.
@@ -55,6 +60,8 @@ impl Config {
             trusted_proxies: vec![],
             smtp: None,
             outbound_allow: vec![],
+            nostr_relay: None,
+            nostr_relay_addresses: vec![],
             peers: BTreeMap::new(),
             timezone: String::new(),
             backups_kept: 14,
@@ -87,6 +94,15 @@ impl Config {
         }
         if let Some(v) = get("OUTBOUND_ALLOW") {
             self.outbound_allow = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        }
+        if let Some(v) = get("NOSTR_RELAY") {
+            match url::Url::parse(&v) {
+                Ok(x) if x.scheme() == "ws" || x.scheme() == "wss" => self.nostr_relay = Some(v),
+                _ => return Err(format!("{p}_NOSTR_RELAY is not a ws(s) URL")),
+            }
+        }
+        if let Some(v) = get("NOSTR_RELAY_ADDRESSES") {
+            self.nostr_relay_addresses = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         }
         if let Some(v) = get("TIMEZONE") {
             self.timezone = v;
