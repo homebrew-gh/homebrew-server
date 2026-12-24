@@ -1220,6 +1220,7 @@ name = "notes"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures-util",
  "homebrew-server",
  "nostr",
  "rand 0.8.8",
@@ -1227,6 +1228,7 @@ dependencies = [
  "serde_json",
  "time",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
