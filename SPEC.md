@@ -385,6 +385,27 @@ is off unless an app asks, so an app that moves to this version changes nothing.
   each child that would come back with it; a refusal leaves everything deleted. It does nothing by
   default.
 
+### Added for the health app (M1, 24 Dec 2026)
+
+Accepted by Sam on 24 Dec 2026 as ERV's PROPOSALS E1, E2, E4 and E7. All of it is off unless an app asks,
+except exact numbers, which every app gets.
+
+- **Private types** (E1). `RecordType::private_by_default()`: `private` when no visibility is sent, however
+  many members the household has; the owner may still share the record. `RecordType::always_private()`:
+  `household` is refused as well (`400`, `visibility`) on create, edit, import and an approved draft. A
+  credential that may not touch private records is refused, never given a shared one. Neither goes with
+  `always_shared`, nor on a child, which takes its parent's visibility: the server doesn't start.
+- **Larger JSON fields** (E2). `Field::max_json(bytes)` lets one list or object hold up to 1 MiB
+  (`JSON_FIELD_MAX`). The default stays 64 KiB. A draft of such a type may be larger by as much as its
+  fields ask for beyond the default; other drafts stay at 256 KiB. A request body still holds 2 MiB.
+- **Exact numbers** (E4). `serde_json`'s `float_roundtrip` is on, so a JSON number comes back as the same
+  double. Before, about one in six numbers with many digits changed in the last one.
+- **Answers that depend on who asks** (E7). `RecordHooks::read_extras_for(tx, caller, rec, out)` runs last
+  and may add keys or take them out, in every answer that shows the record: get, list, writes, the change
+  feed, `/records`, drafts, MCP and exports. By default it is `read_extras`. `Caller::via_cookie` says the session
+  came in the browser's cookie. Cards and search text have their own hooks, so an app that hides a part
+  leaves it out there too.
+
 ### The bitcoin price (22 Dec 2026)
 
 Accepted by Sam on 22 Dec 2026 as NoMoXcel's PROPOSALS N6. Off unless an app asks for it, so an app that
