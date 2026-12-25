@@ -96,6 +96,11 @@ fn note_of(b: &Map<String, Value>) -> ApiResult<Option<String>> {
     }
 }
 
+/// The most bytes a draft's content may hold. A link has no type of its own.
+fn max_draft(s: &State, record_type: &str) -> usize {
+    s.app.record(record_type).map(|rt| rt.max_draft()).unwrap_or(256 * 1024)
+}
+
 /// The type a draft writes: refused when unknown, or when the app leaves that write to its operations.
 fn draftable<'a>(s: &'a State, record_type: &str, edits: bool) -> ApiResult<&'a records::RecordType> {
     let write = if edits { records::Write::Edit } else { records::Write::Create };
@@ -182,7 +187,7 @@ async fn create_route(AxState(s): AxState<State>, Extension(ctx): Extension<Ctx>
     };
     let note = note_of(&b)?;
     let text = Value::Object(content.clone()).to_string();
-    if text.len() > 256 * 1024 {
+    if text.len() > max_draft(&s, &record_type) {
         return Err(ApiError::TooLarge);
     }
     let st = s.clone();
@@ -228,7 +233,7 @@ async fn put_route(AxState(s): AxState<State>, Extension(ctx): Extension<Ctx>, P
             let (rt, target, _, _, _, old_note) = own_draft(tx, &caller, &h, &id)?;
             check_new_draft(tx, &st, &caller, &h, &rt, target.as_deref(), &content)?;
             let text = Value::Object(content).to_string();
-            if text.len() > 256 * 1024 {
+            if text.len() > max_draft(&st, &rt) {
                 return Err(ApiError::TooLarge);
             }
             tx.execute(

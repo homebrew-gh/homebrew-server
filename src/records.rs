@@ -107,6 +107,11 @@ pub enum Kind {
     JsonObject,
 }
 
+/// What a JSON field holds unless it asks for more.
+pub const JSON_FIELD: usize = 64 * 1024;
+/// The most a JSON field may ask for: a request body holds twice this.
+pub const JSON_FIELD_MAX: usize = 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct Field {
     pub name: &'static str,
@@ -120,11 +125,13 @@ pub struct Field {
     /// A reference that may name a record not everyone who sees this one can see. They get
     /// `{"private": true}` in place of the id (see [`Field::masked`]).
     pub masked: bool,
+    /// The most bytes a JSON field may hold (see [`Field::max_json`]).
+    pub max_json: usize,
 }
 
 impl Field {
     pub const fn new(name: &'static str, kind: Kind) -> Self {
-        Field { name, column: name, kind, required: false, default: None, derived: false, masked: false }
+        Field { name, column: name, kind, required: false, default: None, derived: false, masked: false, max_json: JSON_FIELD }
     }
     pub fn required(mut self) -> Self {
         self.required = true;
@@ -147,6 +154,12 @@ impl Field {
     /// `{"private": true}` and can't set, replace or clear it.
     pub fn masked(mut self) -> Self {
         self.masked = true;
+        self
+    }
+    /// Let a JSON field hold up to `bytes`, at most [`JSON_FIELD_MAX`]. The default is
+    /// [`JSON_FIELD`]. Only for [`Kind::JsonList`] and [`Kind::JsonObject`].
+    pub fn max_json(mut self, bytes: usize) -> Self {
+        self.max_json = bytes;
         self
     }
     /// A list stored as `<name>_json`.
@@ -263,6 +276,14 @@ pub trait RecordHooks: Send + Sync {
     fn read_extras(&self, _tx: &Transaction<'_>, _rec: &Record, _out: &mut Map<String, Value>) -> rusqlite::Result<()> {
         Ok(())
     }
+    /// Like `read_extras`, for an answer that depends on who asks. It runs last, so it may also take
+    /// keys out of `out`: a part its owner didn't share, or one a browser shouldn't get
+    /// ([`Caller::via_cookie`]). Every route that shows the record calls this one, the change feed
+    /// included; by default it is [`RecordHooks::read_extras`]. Cards and search text have hooks of
+    /// their own.
+    fn read_extras_for(&self, tx: &Transaction<'_>, _caller: &Caller, rec: &Record, out: &mut Map<String, Value>) -> rusqlite::Result<()> {
+        self.read_extras(tx, rec, out)
+    }
     /// The card's content. Default: the first text field, no summary. Anything counted, summed or
     /// named from other records must be limited to what `caller` can see (B §16 rule 2).
     fn card(&self, _tx: &Transaction<'_>, _s: &State, _caller: &Caller, rt: &RecordType, rec: &Record) -> CardParts {
@@ -321,6 +342,10 @@ pub struct RecordType {
     pub archived_field: Option<&'static str>,
     /// Always `household` (see [`RecordType::always_shared`]).
     pub always_shared: bool,
+    /// `private` unless the request says otherwise (see [`RecordType::private_by_default`]).
+    pub private_by_default: bool,
+    /// Always `private` (see [`RecordType::always_private`]).
+    pub always_private: bool,
     /// Writes no route or draft offers (see [`RecordType::only_operations`]). Empty by default.
     pub closed: Vec<Write>,
     pub hooks: Arc<dyn RecordHooks>,
@@ -338,6 +363,8 @@ impl RecordType {
             filters: vec![],
             archived_field: None,
             always_shared: false,
+            private_by_default: false,
+            always_private: false,
             closed: vec![],
             hooks: Arc::new(NoHooks),
         }
@@ -371,6 +398,18 @@ impl RecordType {
         self.always_shared = true;
         self
     }
+    /// A record of this type is `private` when no visibility is sent, however many members the
+    /// household has. Its owner may still share it.
+    pub fn private_by_default(mut self) -> Self {
+        self.private_by_default = true;
+        self
+    }
+    /// A record of this type is only ever its owner's: `private` when no visibility is sent, and
+    /// `household` is refused on create, edit and import.
+    pub fn always_private(mut self) -> Self {
+        self.always_private = true;
+        self
+    }
     /// Leave these writes to the app's own operations, for records that must add up with others: no
     /// route is registered for them and no draft may ask for them. App code can still call
     /// [`create`], [`edit`], [`soft_delete`], [`hard_delete`] and [`restore`]. Deleting a parent still
@@ -378,6 +417,15 @@ impl RecordType {
     pub fn only_operations(mut self, writes: &[Write]) -> Self {
         self.closed.extend_from_slice(writes);
         self
+    }
+    /// Whether this type never has visibility `v`.
+    fn refuses_visibility(&self, v: &str) -> bool {
+        (self.always_shared && v == "private") || (self.always_private && v == "household")
+    }
+    /// The most bytes a draft of this type may hold: 256 KiB, and more where a field asks for more.
+    pub(crate) fn max_draft(&self) -> usize {
+        const DRAFT: usize = 256 * 1024;
+        DRAFT + self.fields.iter().map(|f| f.max_json.saturating_sub(JSON_FIELD)).sum::<usize>()
     }
     /// Whether the public routes and drafts offer this write.
     pub fn offers(&self, w: Write) -> bool {
@@ -522,7 +570,7 @@ fn check_value(f: &Field, v: &Value) -> ApiResult<Option<SqlValue>> {
                 return Err(bad());
             }
             let t = v.to_string();
-            if t.len() > 64 * 1024 {
+            if t.len() > f.max_json {
                 return Err(bad());
             }
             SqlValue::Text(t)
@@ -532,7 +580,7 @@ fn check_value(f: &Field, v: &Value) -> ApiResult<Option<SqlValue>> {
                 return Err(bad());
             }
             let t = v.to_string();
-            if t.len() > 64 * 1024 {
+            if t.len() > f.max_json {
                 return Err(bad());
             }
             SqlValue::Text(t)
@@ -754,7 +802,7 @@ pub fn to_json(tx: &Transaction<'_>, s: &State, caller: &Caller, rt: &RecordType
     }
     m.insert("extensions".into(), Value::Object(rec.extensions.clone()));
     m.insert("links".into(), Value::Array(crate::interop::visible_links(tx, s, caller, rt.name, &rec.id)?));
-    rt.hooks.read_extras(tx, rec, &mut m)?;
+    rt.hooks.read_extras_for(tx, caller, rec, &mut m)?;
     Ok(Value::Object(m))
 }
 
@@ -990,8 +1038,9 @@ fn owner_and_visibility(
     } else {
         let vis = match control.get("visibility") {
             None | Some(Value::Null) if rt.always_shared => "household".to_string(),
+            None | Some(Value::Null) if rt.private_by_default || rt.always_private => "private".to_string(),
             None | Some(Value::Null) => default_visibility(tx, &h.id)?.to_string(),
-            Some(Value::String(v)) if v == "private" && rt.always_shared => return Err(ApiError::Validation("visibility".into())),
+            Some(Value::String(v)) if rt.refuses_visibility(v) => return Err(ApiError::Validation("visibility".into())),
             Some(Value::String(v)) if v == "private" || v == "household" => v.clone(),
             _ => return Err(ApiError::Validation("visibility".into())),
         };
@@ -1383,7 +1432,7 @@ pub fn edit(
     }
     let new_vis = match control.get("visibility") {
         None => None,
-        Some(Value::String(v)) if v == "private" && rt.always_shared => return Err(ApiError::Validation("visibility".into())),
+        Some(Value::String(v)) if rt.refuses_visibility(v) => return Err(ApiError::Validation("visibility".into())),
         Some(Value::String(v)) if v == "private" || v == "household" => {
             if v != &rec.visibility {
                 if rt.parent.is_some() {
@@ -1996,6 +2045,19 @@ pub fn check_tables(tx: &Transaction<'_>, records: &[RecordType]) -> Result<(), 
         if let Some(f) = rt.fields.iter().find(|f| f.masked) {
             if !matches!(f.kind, Kind::Ref(_)) || rt.parent.as_ref().map(|p| p.field) == Some(f.name) {
                 return Err(format!("{}: {} can't be masked", rt.name, f.name));
+            }
+        }
+        if let Some(f) = rt.fields.iter().find(|f| f.max_json != JSON_FIELD) {
+            if !matches!(f.kind, Kind::JsonList | Kind::JsonObject) || f.max_json > JSON_FIELD_MAX {
+                return Err(format!("{}: {} can't hold {} bytes of JSON", rt.name, f.name, f.max_json));
+            }
+        }
+        if rt.private_by_default || rt.always_private {
+            if rt.always_shared {
+                return Err(format!("{} can't be both always shared and private", rt.name));
+            }
+            if rt.parent.is_some() {
+                return Err(format!("{}: a child takes its parent's visibility", rt.name));
             }
         }
         if let Some(p) = &rt.parent {

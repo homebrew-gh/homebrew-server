@@ -75,6 +75,8 @@ pub struct Caller {
     /// A per-request NIP-98 event's `payload` tag, already checked equal to the body's hash.
     pub nip98_payload: bool,
     pub trusted_device_id: Option<String>,
+    /// The session came in the browser's cookie, not in an `Authorization` header.
+    pub via_cookie: bool,
 }
 
 impl Caller {
@@ -242,6 +244,7 @@ pub async fn resolve(
                     pubkey: Some(v.pubkey),
                     nip98_payload: has_payload,
                     trusted_device_id: None,
+                    via_cookie: false,
                 },
                 false,
             )));
@@ -252,7 +255,7 @@ pub async fn resolve(
         if tok.is_empty() {
             return Ok(None);
         }
-        return token_caller(state, &tok, Some("session")).await.map(|c| Some((c, true)));
+        return token_caller(state, &tok, Some("session")).await.map(|c| Some((Caller { via_cookie: true, ..c }, true)));
     }
     Ok(None)
 }
@@ -347,6 +350,7 @@ pub async fn token_caller(state: &State, secret: &str, only_kind: Option<&'stati
         pubkey,
         nip98_payload: false,
         trusted_device_id: device,
+        via_cookie: false,
     })
 }
 

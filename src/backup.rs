@@ -223,6 +223,7 @@ pub fn person_caller(c: &Connection, user_id: &str) -> rusqlite::Result<Option<C
             pubkey: None,
             nip98_payload: false,
             trusted_device_id: None,
+            via_cookie: false,
         })
     })
     .optional()
