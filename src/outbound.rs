@@ -107,6 +107,11 @@ fn url_ok(policy: &Policy, url: &url::Url) -> bool {
 }
 
 fn build(policy: Policy, timeout: Duration) -> reqwest::Client {
+    builder(policy).read_timeout(Duration::from_secs(15)).timeout(timeout).build().expect("http client")
+}
+
+/// What every client has: no proxy, checked addresses and redirects.
+fn builder(policy: Policy) -> reqwest::ClientBuilder {
     let p2 = policy.clone();
     reqwest::Client::builder()
         .no_proxy()
@@ -121,20 +126,51 @@ fn build(policy: Policy, timeout: Duration) -> reqwest::Client {
             }
         }))
         .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(15))
-        .timeout(timeout)
         .user_agent("homebrew-server")
-        .build()
-        .expect("http client")
 }
 
 #[derive(Clone)]
 pub struct Outbound {
     user: reqwest::Client,
     admin: reqwest::Client,
+    /// Admin integrations whose answer is read as it arrives. Its limits are each call's own.
+    stream: reqwest::Client,
     user_policy: Policy,
     admin_policy: Policy,
     allow: Arc<RwLock<Allow>>,
+}
+
+/// How long an answer read in pieces may take, and how large it may be.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamLimits {
+    /// Until the answer begins, and between two pieces.
+    pub silence: Duration,
+    /// From asking to the last piece.
+    pub total: Duration,
+    pub bytes: usize,
+}
+
+/// An answer that is still arriving. Dropping it hangs up.
+pub struct AdminStream {
+    resp: reqwest::Response,
+    silence: Duration,
+    ends: tokio::time::Instant,
+    left: usize,
+}
+
+impl AdminStream {
+    /// The next piece; `None` when the answer is complete.
+    pub async fn next(&mut self) -> Result<Option<bytes::Bytes>, &'static str> {
+        let by = self.ends.min(tokio::time::Instant::now() + self.silence);
+        match tokio::time::timeout_at(by, self.resp.chunk()).await {
+            Ok(Ok(Some(piece))) => {
+                self.left = self.left.checked_sub(piece.len()).ok_or(DELIVERY_FAILED)?;
+                Ok(Some(piece))
+            }
+            Ok(Ok(None)) => Ok(None),
+            _ => Err(DELIVERY_FAILED),
+        }
+    }
 }
 
 /// The only error text a person sees.
@@ -148,6 +184,7 @@ impl Outbound {
         Outbound {
             user: build(user_policy.clone(), Duration::from_secs(20)),
             admin: build(admin_policy.clone(), Duration::from_secs(20)),
+            stream: builder(admin_policy.clone()).build().expect("http client"),
             user_policy,
             admin_policy,
             allow,
@@ -205,6 +242,32 @@ impl Outbound {
         serde_json::from_slice(&bytes).map_err(|_| DELIVERY_FAILED)
     }
 
+    /// POST JSON to an admin-configured service and read its answer as it arrives, for answers that
+    /// take longer than `post_json_admin` waits. `Err` holds the status when there was one.
+    pub async fn post_json_admin_stream(&self, url: &str, body: &Value, bearer: Option<&str>, limits: StreamLimits) -> Result<AdminStream, Option<u16>> {
+        let u = self.check(false, url).map_err(|_| None)?;
+        let ends = tokio::time::Instant::now() + limits.total;
+        let mut req = self.stream.post(u).json(body);
+        if let Some(b) = bearer {
+            req = req.bearer_auth(b);
+        }
+        let resp = tokio::time::timeout(limits.silence.min(limits.total), req.send())
+            .await
+            .map_err(|_| {
+                tracing::warn!(target: "outbound", "no answer in time");
+                None
+            })?
+            .map_err(|e| {
+                tracing::warn!(target: "outbound", "request failed: {}", e.without_url());
+                None
+            })?;
+        if !resp.status().is_success() {
+            tracing::warn!(target: "outbound", "remote answered {}", resp.status());
+            return Err(Some(resp.status().as_u16()));
+        }
+        Ok(AdminStream { resp, silence: limits.silence, ends, left: limits.bytes })
+    }
+
     async fn post(&self, user: bool, url: &str, body: &Value, headers: &[(&str, String)], bearer: Option<&str>) -> Result<Vec<u8>, &'static str> {
         let u = self.check(user, url).map_err(|_| DELIVERY_FAILED)?;
         if bearer.is_some() && u.scheme() != "https" && user {
@@ -231,8 +294,17 @@ impl Outbound {
     /// GET JSON from another app of the suite with a person's key for it (capped at 2 MiB). `Err`
     /// holds the status when there was one.
     pub async fn get_json_admin(&self, url: &str, bearer: &str) -> Result<Value, Option<u16>> {
+        self.get_json_admin_open(url, Some(bearer)).await
+    }
+
+    /// The same from an admin-configured service that may need no key.
+    pub async fn get_json_admin_open(&self, url: &str, bearer: Option<&str>) -> Result<Value, Option<u16>> {
         let u = self.check(false, url).map_err(|_| None)?;
-        let resp = self.client(false).get(u).bearer_auth(bearer).send().await.map_err(|e| {
+        let mut req = self.client(false).get(u);
+        if let Some(b) = bearer {
+            req = req.bearer_auth(b);
+        }
+        let resp = req.send().await.map_err(|e| {
             tracing::warn!(target: "outbound", "request failed: {}", e.without_url());
             None
         })?;
@@ -277,5 +349,125 @@ mod tests {
         for ok in ["1.1.1.1", "8.8.8.8", "172.32.0.1", "100.128.0.1", "2606:4700:4700::1111", "::ffff:1.1.1.1"] {
             assert!(ip_allowed(ok.parse().unwrap()), "{ok} should be allowed");
         }
+    }
+
+    /// A service that answers as `f` writes: the request it got, then the answer in pieces.
+    async fn service<F, Fut>(f: F) -> (String, Outbound)
+    where
+        F: Fn(String, tokio::net::TcpStream) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        use tokio::io::AsyncReadExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        let f = Arc::new(f);
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let f = f.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0; 4096];
+                    let n = c.read(&mut buf).await.unwrap();
+                    f(String::from_utf8_lossy(&buf[..n]).to_string(), c).await;
+                });
+            }
+        });
+        let out = Outbound::new(Allow::default());
+        out.allow_host_for_test("127.0.0.1");
+        (at, out)
+    }
+    const HEAD: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+    fn limits() -> StreamLimits {
+        StreamLimits { silence: Duration::from_millis(400), total: Duration::from_secs(5), bytes: 1000 }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_answer_comes_in_pieces_as_they_are_sent() {
+        use tokio::io::AsyncWriteExt;
+        let (go, wait) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let wait = Arc::new(tokio::sync::Mutex::new(wait));
+        let (at, out) = service(move |req, mut c| {
+            let wait = wait.clone();
+            async move {
+                assert!(req.starts_with("POST /v1/x ") && req.to_lowercase().contains("authorization: bearer k1") && req.ends_with("{\"a\":1}"), "{req}");
+                c.write_all(format!("{HEAD}one").as_bytes()).await.unwrap();
+                // The second piece is sent only once the first was read.
+                wait.lock().await.recv().await;
+                c.write_all(b"two").await.unwrap();
+            }
+        })
+        .await;
+        let mut a = out.post_json_admin_stream(&format!("{at}/v1/x"), &serde_json::json!({"a": 1}), Some("k1"), limits()).await.unwrap();
+        assert_eq!(a.next().await.unwrap().as_deref(), Some(&b"one"[..]));
+        go.send(()).unwrap();
+        assert_eq!(a.next().await.unwrap().as_deref(), Some(&b"two"[..]));
+        assert_eq!(a.next().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_stream_stops_at_silence_at_its_size_and_at_its_total_time() {
+        use tokio::io::AsyncWriteExt;
+        let (at, out) = service(|req, mut c| async move {
+            c.write_all(HEAD.as_bytes()).await.unwrap();
+            if req.contains("/quiet") {
+                c.write_all(b"x").await.unwrap();
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            } else if req.contains("/big") {
+                c.write_all(&[b'x'; 1001]).await.unwrap();
+            } else {
+                while c.write_all(b"x").await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        })
+        .await;
+        for (path, l) in [("quiet", limits()), ("big", limits()), ("slow", StreamLimits { total: Duration::from_millis(500), ..limits() })] {
+            let t = std::time::Instant::now();
+            let mut a = out.post_json_admin_stream(&format!("{at}/{path}"), &serde_json::json!({}), None, l).await.unwrap();
+            let end = loop {
+                match a.next().await {
+                    Ok(Some(_)) => {}
+                    other => break other,
+                }
+            };
+            assert_eq!(end, Err(DELIVERY_FAILED), "{path}");
+            assert!(t.elapsed() < Duration::from_secs(2), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_stream_hangs_up() {
+        use tokio::io::AsyncWriteExt;
+        let (told, mut hung_up) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (at, out) = service(move |_, mut c| {
+            let told = told.clone();
+            async move {
+                c.write_all(HEAD.as_bytes()).await.unwrap();
+                while c.write_all(b"x").await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let _ = told.send(());
+            }
+        })
+        .await;
+        let mut a = out.post_json_admin_stream(&at, &serde_json::json!({}), None, limits()).await.unwrap();
+        a.next().await.unwrap();
+        drop(a);
+        tokio::time::timeout(Duration::from_secs(2), hung_up.recv()).await.expect("the service was still sending").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stream_is_only_opened_to_an_allowed_address_and_tells_a_refusal_apart() {
+        use tokio::io::AsyncWriteExt;
+        let (at, out) = service(|req, mut c| async move {
+            let head = if req.contains("/away") { "HTTP/1.1 307 X\r\nlocation: http://127.0.0.2:9/\r\ncontent-length: 0\r\n\r\n" } else { "HTTP/1.1 402 X\r\ncontent-length: 0\r\n\r\n" };
+            c.write_all(head.as_bytes()).await.unwrap();
+        })
+        .await;
+        let ask = |o: Outbound, url: String| async move { o.post_json_admin_stream(&url, &serde_json::json!({}), None, limits()).await.map(|_| ()) };
+        assert_eq!(ask(out.clone(), format!("{at}/x")).await, Err(Some(402)));
+        assert_eq!(ask(out.clone(), format!("{at}/away")).await, Err(Some(307)), "a redirect to an address that isn't allowed is not followed");
+        assert_eq!(ask(Outbound::new(Allow::default()), format!("{at}/x")).await, Err(None));
+        assert_eq!(ask(out.clone(), "file:///etc/passwd".into()).await, Err(None));
+        assert_eq!(out.get_json_admin_open(&format!("{at}/x"), None).await, Err(Some(402)));
     }
 }

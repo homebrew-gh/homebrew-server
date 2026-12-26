@@ -443,6 +443,24 @@ pub fn open_user_credential(
     Ok(Some(Zeroizing::new(secret)))
 }
 
+/// Store the one server-wide secret of this kind in place of any other, or remove it with `None`.
+/// For an app's own admin routes; `/admin/credentials` lists it with the rest.
+pub fn set_server_credential(tx: &rusqlite::Transaction<'_>, s: &State, kind: &str, label: &str, secret: Option<&str>) -> ApiResult<()> {
+    if let Some(secret) = secret {
+        check_new(kind, label, secret)?;
+    }
+    tx.execute("DELETE FROM credentials WHERE owner_user_id IS NULL AND household_id IS NULL AND kind = ?1", [kind])?;
+    if let Some(secret) = secret {
+        let id = crate::util::new_id();
+        let blob = s.secrets.seal_credential(&id, None, None, kind, secret).map_err(ApiError::internal)?;
+        tx.execute(
+            "INSERT INTO credentials (id, kind, label, secret_encrypted, created_utc) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, kind, label, blob, s.now()],
+        )?;
+    }
+    Ok(())
+}
+
 /// A server-wide credential's secret by kind (for app integrations).
 pub async fn server_credential(s: &State, kind: &str) -> Option<String> {
     let k = kind.to_string();

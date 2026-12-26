@@ -126,7 +126,8 @@ Each module names the BACKEND section it builds and the TimeStamp text it ports.
   XChaCha20-Poly1305, blob `0x01 ‖ kid ‖ nonce ‖ ct`, associated data binding table, row and owning
   columns. `needs_reentry` instead of failing. Offline rotation with crash recovery that runs before
   any key is generated.
-- `credentials` table and `/admin/credentials` routes.
+- `credentials` table and `/admin/credentials` routes. `set_server_credential` keeps one server-wide
+  secret of a kind, for an app whose own admin settings hold it.
 
 ### 3.9 `outbound` — every request the server makes (B §12; TS §10.4)
 - One client: `http`/`https` only, no environment proxy, the IP checked after DNS against TS
@@ -134,6 +135,9 @@ Each module names the BACKEND section it builds and the TimeStamp text it ports.
   connect/TLS/header/whole-request timeouts, body caps.
 - Two flavours: user-supplied URLs (never local) and admin integrations (local only for hosts in
   `<APP>_OUTBOUND_ALLOW`).
+- `post_json_admin_stream` reads an admin integration's answer as it arrives, for answers that take
+  minutes: the same address and redirect checks, with the caller's limits on silence, total time and
+  size. Dropping the answer hangs up.
 - Fixed error texts to people; remote detail to the log.
 
 ### 3.10 `jobs` — the queue and scheduler (B §12; TS §10.2, §10.9)
