@@ -82,7 +82,8 @@ pub fn store(s: &State, tx: &Transaction<'_>, bytes: &[u8]) -> ApiResult<(String
     let sha = crate::util::sha256_hex(bytes);
     let mime = detect_type(bytes).unwrap_or("application/octet-stream").to_string();
     let path = blob_path(s, &sha).ok_or_else(|| ApiError::internal("no data folder"))?;
-    if !path.exists() {
+    // One that is there but damaged is put right: its name is the hash of what was just sent.
+    if !std::fs::read(&path).is_ok_and(|have| have == bytes) {
         let data = s.data.as_ref().expect("checked");
         let tmp = data.staging().join(format!("upload-{}", crate::util::new_id()));
         {

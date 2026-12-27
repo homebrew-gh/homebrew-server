@@ -614,7 +614,7 @@ fn sql_to_json(f: &Field, v: SqlValue) -> Value {
 
 pub fn load(tx: &Transaction<'_>, rt: &RecordType, id: &str) -> rusqlite::Result<Option<Record>> {
     let sql = format!("SELECT {} FROM {} WHERE id = ?1", rt.select_cols(), rt.table);
-    tx.query_row(&sql, [id], |r| row_to_record(rt, r)).optional()
+    tx.prepare_cached(&sql)?.query_row([id], |r| row_to_record(rt, r)).optional()
 }
 
 pub fn row_to_record(rt: &RecordType, r: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {

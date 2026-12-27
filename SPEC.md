@@ -410,6 +410,16 @@ except exact numbers, which every app gets.
   came in the browser's cookie. Cards and search text have their own hooks, so an app that hides a part
   leaves it out there too.
 
+### Damaged files and feed pages (27 Dec 2026)
+
+ERV's PROPOSALS E8 and E9. Every app gets both; no answer changes.
+
+- **An upload mends a damaged file.** An upload whose file is already stored is compared with it, and takes its
+  place if they differ. The name is the hash of the content, so the upload is right by definition. Before, only a
+  missing file was written again.
+- **A feed page builds only what it sends.** It finds the next changes by number across every type and then loads
+  those records. Before, it built up to a page of each type and dropped the rest.
+
 ### The bitcoin price (22 Dec 2026)
 
 Accepted by Sam on 22 Dec 2026 as NoMoXcel's PROPOSALS N6. Off unless an app asks for it, so an app that

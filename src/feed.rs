@@ -14,7 +14,7 @@ use crate::accounts::household_tx;
 use crate::auth::Caller;
 use crate::db::{current_change_seq, meta_get};
 use crate::error::{bad, ApiError, ApiResult};
-use crate::records::{self, row_to_record, visible_clause, COMMON_COLUMNS};
+use crate::records::{self, visible_clause, RecordType};
 use crate::routes::{Access, Ctx, RouteTable, Scope};
 use crate::server::State;
 
@@ -74,9 +74,9 @@ pub fn open_cursor(app: &str, epoch: &str, household_id: &str, caller: &Caller, 
     Ok((pos, floor))
 }
 
-/// One item before it is numbered.
-enum Item {
-    Changed(Value),
+/// What a change number belongs to.
+enum Found<'a> {
+    Record(&'a RecordType, String),
     Removed(Value),
 }
 
@@ -111,13 +111,13 @@ pub fn page(
     if pos > 0 && pos < pruned {
         return Err(ApiError::Resync);
     }
-    let mut items: Vec<(i64, Item)> = vec![];
+    // The change numbers first, and then only the records this page sends.
+    let mut found: Vec<(i64, Found)> = vec![];
     for rt in &s.app.records {
         // Live records the caller sees, and deleted markers the caller is owed.
         let (vis, vp) = visible_clause(caller);
-        let cols = COMMON_COLUMNS.iter().copied().chain(rt.fields.iter().map(|f| f.column)).map(|c| format!("r.{c}")).collect::<Vec<_>>().join(", ");
         let sql = format!(
-            "SELECT {cols} FROM {} r WHERE r.household_id = ? AND r.change_seq > ? AND r.change_seq <= ? AND {vis}
+            "SELECT r.change_seq, r.id FROM {} r WHERE r.household_id = ? AND r.change_seq > ? AND r.change_seq <= ? AND {vis}
              AND (r.deleted_utc IS NULL OR r.change_seq > ?) ORDER BY r.change_seq LIMIT ?",
             rt.table
         );
@@ -126,16 +126,10 @@ pub fn page(
         p.push(SqlValue::Integer(floor));
         p.push(SqlValue::Integer(limit + 1));
         let mut st = tx.prepare(&sql)?;
-        let recs = st.query_map(params_from_iter(p), |r| row_to_record(rt, r))?.collect::<Result<Vec<_>, _>>()?;
-        for rec in recs {
-            let r = s.ref_of(rt.name, &rec.id);
-            if rec.deleted_utc.is_some() {
-                items.push((rec.change_seq, Item::Changed(json!({"ref": r, "id": rec.id, "deleted": true}))));
-            } else {
-                let mut v = records::to_json(tx, s, caller, rt, &rec, &h.slug)?;
-                v["deleted"] = json!(false);
-                items.push((rec.change_seq, Item::Changed(v)));
-            }
+        let rows = st.query_map(params_from_iter(p), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (seq, id) = row?;
+            found.push((seq, Found::Record(rt, id)));
         }
     }
     // Removals owed: the token allows the old visibility, the caller could see it, and either it
@@ -172,26 +166,34 @@ pub fn page(
                     continue;
                 }
             }
-            items.push((seq, Item::Removed(json!({"ref": s.ref_of(&rtype, &rid), "id": rid}))));
+            found.push((seq, Found::Removed(json!({"ref": s.ref_of(&rtype, &rid), "id": rid}))));
             owed += 1;
             if owed > limit {
                 break;
             }
         }
     }
-    items.sort_by_key(|(seq, _)| *seq);
-    let more = items.len() as i64 > limit;
-    items.truncate(limit as usize);
-    let last = items.last().map(|(seq, _)| *seq);
+    found.sort_by_key(|(seq, _)| *seq);
+    let more = found.len() as i64 > limit;
+    found.truncate(limit as usize);
+    let last = found.last().map(|(seq, _)| *seq);
     let mut changed = vec![];
     let mut removed = vec![];
-    for (i, (_, it)) in items.into_iter().enumerate() {
+    for (i, (_, it)) in found.into_iter().enumerate() {
         match it {
-            Item::Changed(mut v) => {
+            Found::Record(rt, id) => {
+                let rec = records::load(tx, rt, &id)?.ok_or_else(|| ApiError::internal("a record left during a read"))?;
+                let mut v = if rec.deleted_utc.is_some() {
+                    json!({"ref": s.ref_of(rt.name, &rec.id), "id": rec.id, "deleted": true})
+                } else {
+                    let mut v = records::to_json(tx, s, caller, rt, &rec, &h.slug)?;
+                    v["deleted"] = json!(false);
+                    v
+                };
                 v["pos"] = json!(i + 1);
                 changed.push(v);
             }
-            Item::Removed(mut v) => {
+            Found::Removed(mut v) => {
                 v["pos"] = json!(i + 1);
                 removed.push(v);
             }

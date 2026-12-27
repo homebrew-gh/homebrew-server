@@ -356,3 +356,31 @@ async fn ts_TestInvP4ChangesStartNow() {
     let r = ts.get("/api/v1/households/home/changes?start=now&limit=0", b(&w.member)).await;
     assert_eq!((r.code(), r.json.clone()), (400, json!({"error": "invalid limit"})));
 }
+
+/// A page holds the next changes of every type together, in order, whatever its size.
+#[tokio::test]
+async fn pages_of_any_size_say_the_same() {
+    let w = world();
+    let ts = &w.ts;
+    let mut gone = vec![];
+    for n in 0..12 {
+        let note = note(ts, &w.owner, "home", &format!("Note {n}"), if n % 3 == 0 { "private" } else { "household" }).await;
+        item(ts, &w.owner, "home", &id(&note), "milk").await;
+        gone.push(id(&note));
+    }
+    let (_, start, _) = ts.feed_from(b(&w.member), "home", 500, None).await;
+    for i in [1, 4, 7] {
+        assert_eq!(ts.delete(&format!("/api/v1/households/home/notes/{}", gone[i]), b(&w.owner)).await.code(), 204);
+    }
+    let tidy = |items: Vec<Value>| items.into_iter().map(|mut v| { v.as_object_mut().unwrap().remove("pos"); v }).collect::<Vec<_>>();
+    for from in [None, Some(start)] {
+        let (all, _, _) = ts.feed_from(b(&w.member), "home", 1000, from.clone()).await;
+        assert!(all.len() > 3, "{}", all.len());
+        let all = tidy(all);
+        for limit in [1, 2, 3, 7, all.len(), all.len() + 1] {
+            let (some, _, pages) = ts.feed_from(b(&w.member), "home", limit, from.clone()).await;
+            assert_eq!(tidy(some), all, "pages of {limit}");
+            assert_eq!(pages, all.len().div_ceil(limit), "pages of {limit}");
+        }
+    }
+}
